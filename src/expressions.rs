@@ -7,15 +7,17 @@
 //! - Typed `Struct` Series outputs for clean Polars `DataFrame` / `LazyFrame` pipelines.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use polars::prelude::*;
 use pyo3_polars::derive::polars_expr;
-use serde::de::{self, Deserialize, DeserializeSeed, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 use crate::bifsg::{
-    BifsgConfig, BifsgPrediction, GeoColumn, lookup_geo_batch, predict_both_pair_bifsg_batch,
-    predict_race_pair_bifsg_batch, resolve_broadcast_len,
+    BifsgConfig, BifsgPrediction, CovariateInputs, EmptyGeo, GeoColumn, GeoInputs,
+    lookup_geo_batch, predict_both_pair_bifsg_batch, predict_race_pair_bifsg_batch,
+    resolve_broadcast_len,
 };
 use crate::dedup::{DedupPair, DedupSingle, INVALID_KEY, scatter_f32, scatter_static_str};
 use crate::geo::GeoMatch;
@@ -511,37 +513,38 @@ fn de_opt_f64<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_option(OptVisitor)
 }
 
+struct PriorSeed;
+
+impl<'de> DeserializeSeed<'de> for PriorSeed {
+    type Value = [f64; 5];
+    fn deserialize<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+        struct SeqVisitor;
+        impl<'de> Visitor<'de> for SeqVisitor {
+            type Value = [f64; 5];
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 5-element sequence of numbers")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut arr = [0.0f64; 5];
+                for (i, slot) in arr.iter_mut().enumerate() {
+                    let val: FlexF64 = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+                    *slot = val.0;
+                }
+                if seq.next_element::<FlexF64>()?.is_some() {
+                    return Err(de::Error::invalid_length(6, &self));
+                }
+                Ok(arr)
+            }
+        }
+        d.deserialize_seq(SeqVisitor)
+    }
+}
+
 fn de_opt_prior<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<[f64; 5]>, D::Error> {
-    struct PriorSeed;
-    impl<'de> DeserializeSeed<'de> for PriorSeed {
-        type Value = [f64; 5];
-        fn deserialize<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
-            struct SeqVisitor;
-            impl<'de> Visitor<'de> for SeqVisitor {
-                type Value = [f64; 5];
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a 5-element sequence of numbers")
-                }
-                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                    let mut arr = [0.0f64; 5];
-                    for (i, slot) in arr.iter_mut().enumerate() {
-                        let val: FlexF64 = seq
-                            .next_element()?
-                            .ok_or_else(|| de::Error::invalid_length(i, &self))?;
-                        *slot = val.0;
-                    }
-                    if seq.next_element::<FlexF64>()?.is_some() {
-                        return Err(de::Error::invalid_length(6, &self));
-                    }
-                    Ok(arr)
-                }
-            }
-            d.deserialize_seq(SeqVisitor)
-        }
-    }
-
     struct OptPriorVisitor;
     impl<'de> Visitor<'de> for OptPriorVisitor {
         type Value = Option<[f64; 5]>;
@@ -564,6 +567,54 @@ fn de_opt_prior<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_option(OptPriorVisitor)
 }
 
+fn de_opt_party_priors<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, [f64; 5]>>, D::Error> {
+    struct MapSeed;
+    impl<'de> DeserializeSeed<'de> for MapSeed {
+        type Value = BTreeMap<String, [f64; 5]>;
+        fn deserialize<D2: serde::Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            struct PartyMapVisitor;
+            impl<'de> Visitor<'de> for PartyMapVisitor {
+                type Value = BTreeMap<String, [f64; 5]>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a mapping from party string to 5-element float sequence")
+                }
+                fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
+                    let mut map = BTreeMap::new();
+                    while let Some(key) = access.next_key::<String>()? {
+                        let val = access.next_value_seed(PriorSeed)?;
+                        map.insert(key, val);
+                    }
+                    Ok(map)
+                }
+            }
+            d.deserialize_map(PartyMapVisitor)
+        }
+    }
+
+    struct OptPartyVisitor;
+    impl<'de> Visitor<'de> for OptPartyVisitor {
+        type Value = Option<BTreeMap<String, [f64; 5]>>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("none or a mapping from party string to 5-element float sequence")
+        }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            d: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            MapSeed.deserialize(d).map(Some)
+        }
+    }
+    deserializer.deserialize_option(OptPartyVisitor)
+}
+
 /// Keyword arguments passed from Python `register_plugin_function` for BIFSG plugins.
 #[derive(Debug, Default, Clone, serde::Deserialize)]
 #[serde(default)]
@@ -573,6 +624,8 @@ pub struct BifsgKwargs {
     #[serde(deserialize_with = "de_opt_f64")]
     pub smoothing: Option<f64>,
     pub include_geo_level: Option<bool>,
+    #[serde(deserialize_with = "de_opt_party_priors")]
+    pub party_priors: Option<BTreeMap<String, [f64; 5]>>,
 }
 
 fn geo_lookup_output_dtype(input_fields: &[Field]) -> PolarsResult<Field> {
@@ -673,11 +726,14 @@ fn series_to_name_chunked(s: &Series) -> PolarsResult<Cow<'_, StringChunked>> {
 }
 
 #[inline]
-fn format_geo_code_into(m: &GeoMatch, buf: &mut [u8; 5]) -> usize {
+fn format_geo_code_into(m: &GeoMatch, buf: &mut [u8; 15]) -> usize {
     let mut k = m.record.key;
     let width = match m.level {
         crate::geo::GeoLevel::State => 2,
         crate::geo::GeoLevel::Zip | crate::geo::GeoLevel::County => 5,
+        crate::geo::GeoLevel::Tract => 11,
+        crate::geo::GeoLevel::BlockGroup => 12,
+        crate::geo::GeoLevel::Block => 15,
         crate::geo::GeoLevel::None => return 0,
     };
     for pos in (0..width).rev() {
@@ -699,7 +755,7 @@ fn build_geo_lookup_struct(out_name: PlSmallStr, matches: &[Option<GeoMatch>]) -
     let mut b_a = PrimitiveChunkedBuilder::<Float32Type>::new(PlSmallStr::from_static("prob_api"), n);
     let mut b_o = PrimitiveChunkedBuilder::<Float32Type>::new(PlSmallStr::from_static("prob_other"), n);
 
-    let mut code_buf = [0u8; 5];
+    let mut code_buf = [0u8; 15];
     for opt_m in matches {
         match opt_m {
             Some(m) => {
@@ -877,39 +933,116 @@ fn build_gender_fields_for_both(
     ]
 }
 
+static EMPTY_POLARS_COL: EmptyGeo = EmptyGeo;
+
+struct OwnedPolarsCols {
+    zip: PolarsGeoCol,
+    county: PolarsGeoCol,
+    state: PolarsGeoCol,
+    tract: Option<PolarsGeoCol>,
+    block_group: Option<PolarsGeoCol>,
+    block: Option<PolarsGeoCol>,
+    age: Option<PolarsGeoCol>,
+    sex: Option<PolarsGeoCol>,
+    party: Option<PolarsGeoCol>,
+}
+
+impl OwnedPolarsCols {
+    fn as_geo_inputs(&self) -> GeoInputs<'_> {
+        GeoInputs {
+            zip: &self.zip,
+            county: &self.county,
+            state: &self.state,
+            tract: self.tract.as_ref().map_or(&EMPTY_POLARS_COL as &dyn GeoColumn, |c| c),
+            block_group: self
+                .block_group
+                .as_ref()
+                .map_or(&EMPTY_POLARS_COL as &dyn GeoColumn, |c| c),
+            block: self.block.as_ref().map_or(&EMPTY_POLARS_COL as &dyn GeoColumn, |c| c),
+        }
+    }
+
+    fn as_cov_inputs(&self) -> CovariateInputs<'_> {
+        CovariateInputs {
+            age: self.age.as_ref().map_or(&EMPTY_POLARS_COL as &dyn GeoColumn, |c| c),
+            sex: self.sex.as_ref().map_or(&EMPTY_POLARS_COL as &dyn GeoColumn, |c| c),
+            party: self.party.as_ref().map_or(&EMPTY_POLARS_COL as &dyn GeoColumn, |c| c),
+        }
+    }
+}
+
 fn parse_bifsg_config(kwargs: &BifsgKwargs) -> PolarsResult<BifsgConfig> {
-    BifsgConfig::new(kwargs.prior, kwargs.smoothing)
+    BifsgConfig::new(kwargs.prior, kwargs.smoothing, kwargs.party_priors.clone())
         .map_err(|e| polars_err!(InvalidOperation: "{}", e))
 }
 
-fn resolve_len_and_geo(
+fn resolve_len_geo_cov(
     inputs: &[Series],
     geo_start: usize,
-) -> PolarsResult<(usize, PolarsGeoCol, PolarsGeoCol, PolarsGeoCol)> {
+    has_extended: bool,
+) -> PolarsResult<(usize, OwnedPolarsCols)> {
     let lens: Vec<usize> = inputs.iter().map(|s| s.len()).collect();
     let n = resolve_broadcast_len(&lens).map_err(|e| polars_err!(ShapeMismatch: "{}", e))?;
     let zip = PolarsGeoCol::from_series(&inputs[geo_start])?;
     let county = PolarsGeoCol::from_series(&inputs[geo_start + 1])?;
     let state = PolarsGeoCol::from_series(&inputs[geo_start + 2])?;
-    Ok((n, zip, county, state))
+    let (tract, block_group, block) = if inputs.len() >= geo_start + 6 {
+        (
+            Some(PolarsGeoCol::from_series(&inputs[geo_start + 3])?),
+            Some(PolarsGeoCol::from_series(&inputs[geo_start + 4])?),
+            Some(PolarsGeoCol::from_series(&inputs[geo_start + 5])?),
+        )
+    } else {
+        (None, None, None)
+    };
+    let (age, sex, party) = if has_extended {
+        (
+            Some(PolarsGeoCol::from_series(&inputs[geo_start + 6])?),
+            Some(PolarsGeoCol::from_series(&inputs[geo_start + 7])?),
+            Some(PolarsGeoCol::from_series(&inputs[geo_start + 8])?),
+        )
+    } else {
+        (None, None, None)
+    };
+    Ok((
+        n,
+        OwnedPolarsCols {
+            zip,
+            county,
+            state,
+            tract,
+            block_group,
+            block,
+            age,
+            sex,
+            party,
+        },
+    ))
 }
 
 fn run_race_geo(
     out_name: PlSmallStr,
     inputs: &[Series],
     geo_start: usize,
+    has_extended: bool,
     kwargs: &BifsgKwargs,
     make_dedup: impl FnOnce() -> PolarsResult<DedupPair>,
 ) -> PolarsResult<Series> {
     let cfg = parse_bifsg_config(kwargs)?;
     let include_geo_level = kwargs.include_geo_level == Some(true);
-    let (n, zip, county, state) = resolve_len_and_geo(inputs, geo_start)?;
+    let (n, cols) = resolve_len_geo_cov(inputs, geo_start, has_extended)?;
 
     let preds = if n == 0 {
         Vec::new()
     } else {
         let dedup = make_dedup()?;
-        predict_race_pair_bifsg_batch(&dedup, n, &zip, &county, &state, &cfg)
+        predict_race_pair_bifsg_batch(
+            &dedup,
+            n,
+            cols.as_geo_inputs(),
+            cols.as_cov_inputs(),
+            &cfg,
+        )
     };
     let fields = build_race_geo_fields(&preds, "confidence", include_geo_level);
     Ok(StructChunked::from_series(out_name, n, fields.iter())?.into_series())
@@ -919,12 +1052,13 @@ fn run_both_geo(
     out_name: PlSmallStr,
     inputs: &[Series],
     geo_start: usize,
+    has_extended: bool,
     kwargs: &BifsgKwargs,
     make_dedup: impl FnOnce() -> PolarsResult<DedupPair>,
 ) -> PolarsResult<Series> {
     let cfg = parse_bifsg_config(kwargs)?;
     let include_geo_level = kwargs.include_geo_level == Some(true);
-    let (n, zip, county, state) = resolve_len_and_geo(inputs, geo_start)?;
+    let (n, cols) = resolve_len_geo_cov(inputs, geo_start, has_extended)?;
 
     let (gender_fields, race_fields) = if n == 0 {
         (
@@ -933,8 +1067,13 @@ fn run_both_geo(
         )
     } else {
         let dedup = make_dedup()?;
-        let (gender_preds, race_preds) =
-            predict_both_pair_bifsg_batch(&dedup, n, &zip, &county, &state, &cfg);
+        let (gender_preds, race_preds) = predict_both_pair_bifsg_batch(
+            &dedup,
+            n,
+            cols.as_geo_inputs(),
+            cols.as_cov_inputs(),
+            &cfg,
+        );
         (
             build_gender_fields_for_both(n, &dedup.row_indices, dedup.has_nulls, &gender_preds),
             build_race_geo_fields(&race_preds, "race_confidence", include_geo_level),
@@ -947,82 +1086,99 @@ fn run_both_geo(
     Ok(StructChunked::from_series(out_name, n, all_fields.iter())?.into_series())
 }
 
-/// Lookup 2020 US Census DHC Table P11 geographic priors hierarchically (`zip -> county -> state`).
-/// Expects 3 input columns: `[zip, county, state]`.
+/// Lookup 2020 US Census geographic priors hierarchically
+/// (`block -> block_group -> tract -> zip -> county -> state`).
+/// Expects 3 columns `[zip, county, state]` or 6 columns `[zip, county, state, tract, block_group, block]`.
 #[polars_expr(output_type_func=geo_lookup_output_dtype)]
 fn lookup_geo_expr(inputs: &[Series]) -> PolarsResult<Series> {
-    if inputs.len() != 3 {
+    if !matches!(inputs.len(), 3 | 6) {
         polars_bail!(
-            InvalidOperation: "lookup_geo_expr expects 3 input columns (zip, county, state), got {}",
+            InvalidOperation: "lookup_geo_expr expects 3 or 6 input columns, got {}",
             inputs.len()
         );
     }
-    let (n, zip, county, state) = resolve_len_and_geo(inputs, 0)?;
-    let matches = lookup_geo_batch(n, &zip, &county, &state);
+    let (n, cols) = resolve_len_geo_cov(inputs, 0, false)?;
+    let matches = lookup_geo_batch(n, cols.as_geo_inputs());
     build_geo_lookup_struct(inputs[0].name().clone(), &matches)
 }
 
 /// Predict US race/ethnicity via Neural-BIFSG / Neural-BISG / Geo-only from
-/// `[first, last, zip, county, state]` and `BifsgKwargs`.
+/// 5 columns `[first, last, zip, county, state]` or 11 columns
+/// `[first, last, zip, county, state, tract, block_group, block, age, sex, party]`
+/// and `BifsgKwargs`.
 #[polars_expr(output_type_func_with_kwargs=race_geo_output_dtype)]
 fn predict_race_geo(inputs: &[Series], kwargs: BifsgKwargs) -> PolarsResult<Series> {
-    if inputs.len() != 5 {
-        polars_bail!(
-            InvalidOperation: "predict_race_geo expects 5 input columns (first, last, zip, county, state), got {}",
-            inputs.len()
-        );
-    }
+    let has_extended = match inputs.len() {
+        5 => false,
+        11 => true,
+        k => polars_bail!(
+            InvalidOperation: "predict_race_geo expects 5 or 11 input columns, got {}",
+            k
+        ),
+    };
     let first = series_to_name_chunked(&inputs[0])?;
     let last = series_to_name_chunked(&inputs[1])?;
-    run_race_geo(inputs[0].name().clone(), inputs, 2, &kwargs, || {
+    run_race_geo(inputs[0].name().clone(), inputs, 2, has_extended, &kwargs, || {
         DedupPair::from_string_chunked_pair(&first, &last)
     })
 }
 
-/// Predict US race/ethnicity via Neural-BIFSG from `[full_name, zip, county, state]` and `BifsgKwargs`.
+/// Predict US race/ethnicity via Neural-BIFSG from 4 columns `[full_name, zip, county, state]`
+/// or 10 columns `[full_name, zip, county, state, tract, block_group, block, age, sex, party]`
+/// and `BifsgKwargs`.
 #[polars_expr(output_type_func_with_kwargs=race_geo_output_dtype)]
 fn predict_race_full_name_geo(inputs: &[Series], kwargs: BifsgKwargs) -> PolarsResult<Series> {
-    if inputs.len() != 4 {
-        polars_bail!(
-            InvalidOperation: "predict_race_full_name_geo expects 4 input columns (full_name, zip, county, state), got {}",
-            inputs.len()
-        );
-    }
+    let has_extended = match inputs.len() {
+        4 => false,
+        10 => true,
+        k => polars_bail!(
+            InvalidOperation: "predict_race_full_name_geo expects 4 or 10 input columns, got {}",
+            k
+        ),
+    };
     let full = series_to_name_chunked(&inputs[0])?;
-    run_race_geo(inputs[0].name().clone(), inputs, 1, &kwargs, || {
+    run_race_geo(inputs[0].name().clone(), inputs, 1, has_extended, &kwargs, || {
         Ok(DedupPair::from_full_name_chunked(&full))
     })
 }
 
 /// Predict BOTH gender and Neural-BIFSG race/ethnicity in a single deduplicated pass from
-/// `[first, last, zip, county, state]` and `BifsgKwargs`.
+/// 5 columns `[first, last, zip, county, state]` or 11 columns
+/// `[first, last, zip, county, state, tract, block_group, block, age, sex, party]`
+/// and `BifsgKwargs`.
 #[polars_expr(output_type_func_with_kwargs=both_geo_output_dtype)]
 fn predict_both_geo(inputs: &[Series], kwargs: BifsgKwargs) -> PolarsResult<Series> {
-    if inputs.len() != 5 {
-        polars_bail!(
-            InvalidOperation: "predict_both_geo expects 5 input columns (first, last, zip, county, state), got {}",
-            inputs.len()
-        );
-    }
+    let has_extended = match inputs.len() {
+        5 => false,
+        11 => true,
+        k => polars_bail!(
+            InvalidOperation: "predict_both_geo expects 5 or 11 input columns, got {}",
+            k
+        ),
+    };
     let first = series_to_name_chunked(&inputs[0])?;
     let last = series_to_name_chunked(&inputs[1])?;
-    run_both_geo(inputs[0].name().clone(), inputs, 2, &kwargs, || {
+    run_both_geo(inputs[0].name().clone(), inputs, 2, has_extended, &kwargs, || {
         DedupPair::from_string_chunked_pair(&first, &last)
     })
 }
 
 /// Predict BOTH gender and Neural-BIFSG race/ethnicity in a single deduplicated pass from
-/// `[full_name, zip, county, state]` and `BifsgKwargs`.
+/// 4 columns `[full_name, zip, county, state]` or 10 columns
+/// `[full_name, zip, county, state, tract, block_group, block, age, sex, party]`
+/// and `BifsgKwargs`.
 #[polars_expr(output_type_func_with_kwargs=both_geo_output_dtype)]
 fn predict_both_full_name_geo(inputs: &[Series], kwargs: BifsgKwargs) -> PolarsResult<Series> {
-    if inputs.len() != 4 {
-        polars_bail!(
-            InvalidOperation: "predict_both_full_name_geo expects 4 input columns (full_name, zip, county, state), got {}",
-            inputs.len()
-        );
-    }
+    let has_extended = match inputs.len() {
+        4 => false,
+        10 => true,
+        k => polars_bail!(
+            InvalidOperation: "predict_both_full_name_geo expects 4 or 10 input columns, got {}",
+            k
+        ),
+    };
     let full = series_to_name_chunked(&inputs[0])?;
-    run_both_geo(inputs[0].name().clone(), inputs, 1, &kwargs, || {
+    run_both_geo(inputs[0].name().clone(), inputs, 1, has_extended, &kwargs, || {
         Ok(DedupPair::from_full_name_chunked(&full))
     })
 }
@@ -1098,9 +1254,9 @@ mod tests {
         let s_st = Series::full_null(PlSmallStr::from_static("state"), 1, &DataType::Null);
 
         let inputs_geo = [s_zip.clone(), s_cty.clone(), s_st.clone()];
-        let (n, z, c, st) = resolve_len_and_geo(&inputs_geo, 0).unwrap();
+        let (n, cols_geo) = resolve_len_geo_cov(&inputs_geo, 0, false).unwrap();
         assert_eq!(n, 3);
-        let matches = lookup_geo_batch(n, &z, &c, &st);
+        let matches = lookup_geo_batch(n, cols_geo.as_geo_inputs());
         let geo_struct = build_geo_lookup_struct(PlSmallStr::from_static("geo"), &matches).unwrap();
         assert_eq!(geo_struct.len(), 3);
         let st_ca = geo_struct.struct_().unwrap();
@@ -1111,14 +1267,38 @@ mod tests {
         assert_eq!(fields[1].str().unwrap().get(1), Some("37063"));
         assert_eq!(fields[0].str().unwrap().get(2), None);
 
-        // Race geo with broadcast first/last + 3 geo rows + include_geo_level=true
+        // 11-column race geo with broadcast first/last + tract + age + sex + party + party_priors
         let s_first = Series::new(PlSmallStr::from_static("first"), &[Some("Maria")]);
         let s_last = Series::new(PlSmallStr::from_static("last"), &[Some("Garcia")]);
-        let inputs_rg = [s_first, s_last, s_zip.clone(), s_cty.clone(), s_st.clone()];
+        let s_trk = Series::new(
+            PlSmallStr::from_static("tract"),
+            &[None::<&str>, Some("37063000101"), None],
+        );
+        let s_bg = Series::full_null(PlSmallStr::from_static("bg"), 1, &DataType::Null);
+        let s_blk = Series::full_null(PlSmallStr::from_static("blk"), 1, &DataType::Null);
+        let s_age = Series::new(PlSmallStr::from_static("age"), &[Some(22i64), Some(75), None]);
+        let s_sex = Series::new(PlSmallStr::from_static("sex"), &[Some("F"), Some("M"), None]);
+        let s_pty = Series::new(PlSmallStr::from_static("party"), &[Some("DEM"), Some("REP"), None]);
+        let inputs_rg = [
+            s_first,
+            s_last,
+            s_zip.clone(),
+            s_cty.clone(),
+            s_st.clone(),
+            s_trk,
+            s_bg,
+            s_blk,
+            s_age,
+            s_sex,
+            s_pty,
+        ];
+        let mut custom_party = BTreeMap::new();
+        custom_party.insert("dem".to_string(), [0.3, 0.7, 0.5, 0.4, 0.4]);
         let kwargs = BifsgKwargs {
             prior: None,
             smoothing: Some(0.5),
             include_geo_level: Some(true),
+            party_priors: Some(custom_party),
         };
         let first_ca = series_to_name_chunked(&inputs_rg[0]).unwrap();
         let last_ca = series_to_name_chunked(&inputs_rg[1]).unwrap();
@@ -1126,6 +1306,7 @@ mod tests {
             PlSmallStr::from_static("race"),
             &inputs_rg,
             2,
+            true,
             &kwargs,
             || DedupPair::from_string_chunked_pair(&first_ca, &last_ca),
         )
@@ -1134,10 +1315,10 @@ mod tests {
         let rg_fields = out_rg.struct_().unwrap().fields_as_series();
         assert_eq!(rg_fields.len(), 8);
         assert_eq!(rg_fields[7].str().unwrap().get(0), Some("zip"));
-        assert_eq!(rg_fields[7].str().unwrap().get(1), Some("county"));
+        assert_eq!(rg_fields[7].str().unwrap().get(1), Some("tract"));
         assert_eq!(rg_fields[7].str().unwrap().get(2), Some("none"));
 
-        // Geo-only + both-missing in run_both_geo
+        // Geo-only + both-missing in run_both_geo (4-col backward-compat path)
         let s_fn = Series::new(PlSmallStr::from_static("full"), &[None::<&str>, Some("Ada Lovelace"), None]);
         let inputs_bg = [s_fn, s_zip, s_cty, s_st];
         let full_ca = series_to_name_chunked(&inputs_bg[0]).unwrap();
@@ -1145,6 +1326,7 @@ mod tests {
             PlSmallStr::from_static("both"),
             &inputs_bg,
             1,
+            false,
             &kwargs,
             || Ok(DedupPair::from_full_name_chunked(&full_ca)),
         )
@@ -1175,6 +1357,7 @@ mod tests {
             PlSmallStr::from_static("both"),
             &inputs_zero,
             2,
+            false,
             &kwargs,
             || DedupPair::from_string_chunked_pair(&ef_ca, &el_ca),
         )

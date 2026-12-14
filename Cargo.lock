@@ -1037,6 +1037,7 @@ name = "name2demo"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "flate2",
  "polars",
  "pyo3",
  "pyo3-polars",

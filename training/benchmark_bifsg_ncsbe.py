@@ -7,11 +7,13 @@ Downloads Durham County (`ncvoter32.zip`, 17.1 MB) and Alamance County (`ncvoter
   2. Stratified population sample across all eligible Durham + Alamance voters
      (`--all-voters-sample N`, default 50,000; pass `0` to skip or `<0` for all voters).
 
-Compares all 7 baselines / fusion configurations:
+Compares all 11 baselines / fusion configurations:
   - `geo_only_county`, `geo_only_zip`
   - `name_only_last`, `name_only_first_last`
   - `neural_bisg_last_zip`
   - `neural_bifsg_county`, `neural_bifsg_zip`
+  - `neural_bifsg_zip_sex`, `neural_bifsg_zip_age`
+  - `neural_bifsg_zip_age_sex`, `neural_bifsg_zip_age_sex_party`
 including per-class true vs predicted shares, geo-match breakdown (`zip` vs `county` fallback),
 and CFPB weighted-probability vs argmax vs 0.80-threshold aggregate share MAE.
 """
@@ -65,6 +67,9 @@ def _empty_voter_buckets() -> dict[str, list[Any]]:
         "zip": [],
         "county": [],
         "state": [],
+        "sex": [],
+        "age": [],
+        "party": [],
         "y_true": [],
     }
 
@@ -75,6 +80,9 @@ def _append_voter(
     last: str,
     zip_code: str,
     fips: str,
+    sex: str | None,
+    age: int | None,
+    party: str | None,
     y: int,
 ) -> None:
     buckets["first"].append(first)
@@ -82,6 +90,9 @@ def _append_voter(
     buckets["zip"].append(zip_code)
     buckets["county"].append(fips)
     buckets["state"].append("NC")
+    buckets["sex"].append(sex)
+    buckets["age"].append(age)
+    buckets["party"].append(party)
     buckets["y_true"].append(y)
 
 
@@ -111,6 +122,9 @@ def load_ncsbe_voters(
                 i_e = col["ethnic_code"]
                 i_z = col["zip_code"]
                 i_c = col.get("confidential_ind", -1)
+                i_sex = col.get("gender_code", -1)
+                i_age = col.get("age_at_year_end", -1)
+                i_party = col.get("party_cd", -1)
                 max_i = max(i_f, i_l, i_r, i_e, i_z, i_c)
 
                 for line in tf:
@@ -145,16 +159,51 @@ def load_ncsbe_voters(
                     if not nf or not nl:
                         continue
 
+                    raw_sex = (
+                        parts[i_sex].strip().strip('"').strip()
+                        if 0 <= i_sex < len(parts)
+                        else ""
+                    )
+                    raw_age = (
+                        parts[i_age].strip().strip('"').strip()
+                        if 0 <= i_age < len(parts)
+                        else ""
+                    )
+                    raw_party = (
+                        parts[i_party].strip().strip('"').strip()
+                        if 0 <= i_party < len(parts)
+                        else ""
+                    )
+                    sex_val = raw_sex or None
+                    age_val = int(raw_age) if raw_age.isdigit() else None
+                    party_val = raw_party or None
+
                     if all_rows is not None:
                         _append_voter(
-                            all_rows, raw_f_name, raw_l_name, raw_zip, fips, y
+                            all_rows,
+                            raw_f_name,
+                            raw_l_name,
+                            raw_zip,
+                            fips,
+                            sex_val,
+                            age_val,
+                            party_val,
+                            y,
                         )
                         kept_all += 1
 
                     # Strict unseen-name test split (zero overlap with name2demo-v1 train/val!)
                     if split_name_pair(nf, nl) == "test":
                         _append_voter(
-                            unseen_rows, raw_f_name, raw_l_name, raw_zip, fips, y
+                            unseen_rows,
+                            raw_f_name,
+                            raw_l_name,
+                            raw_zip,
+                            fips,
+                            sex_val,
+                            age_val,
+                            party_val,
+                            y,
                         )
                         kept_unseen += 1
 
@@ -405,6 +454,61 @@ def build_benchmark_configs() -> list[tuple[str, Callable[[pl.DataFrame], pl.Dat
                 )
             ),
         ),
+        (
+            "neural_bifsg_zip_sex",
+            lambda d: d.select(
+                r=name2demo.predict_race(
+                    pl.col("first"),
+                    pl.col("last"),
+                    zip=pl.col("zip"),
+                    county=pl.col("county"),
+                    sex=pl.col("sex"),
+                    include_geo_level=True,
+                )
+            ),
+        ),
+        (
+            "neural_bifsg_zip_age",
+            lambda d: d.select(
+                r=name2demo.predict_race(
+                    pl.col("first"),
+                    pl.col("last"),
+                    zip=pl.col("zip"),
+                    county=pl.col("county"),
+                    age=pl.col("age"),
+                    include_geo_level=True,
+                )
+            ),
+        ),
+        (
+            "neural_bifsg_zip_age_sex",
+            lambda d: d.select(
+                r=name2demo.predict_race(
+                    pl.col("first"),
+                    pl.col("last"),
+                    zip=pl.col("zip"),
+                    county=pl.col("county"),
+                    age=pl.col("age"),
+                    sex=pl.col("sex"),
+                    include_geo_level=True,
+                )
+            ),
+        ),
+        (
+            "neural_bifsg_zip_age_sex_party",
+            lambda d: d.select(
+                r=name2demo.predict_race(
+                    pl.col("first"),
+                    pl.col("last"),
+                    zip=pl.col("zip"),
+                    county=pl.col("county"),
+                    age=pl.col("age"),
+                    sex=pl.col("sex"),
+                    party=pl.col("party"),
+                    include_geo_level=True,
+                )
+            ),
+        ),
     ]
 
 
@@ -412,18 +516,18 @@ def print_per_class_table(
     true_dist: dict[str, float], results: dict[str, dict[str, Any]]
 ) -> None:
     print("\nPer-class shares: CFPB weighted (argmax) vs True:")
-    header = f"{'Model':24s} | " + " | ".join(f"{r:15s}" for r in RACE_LABELS)
+    header = f"{'Model':30s} | " + " | ".join(f"{r:15s}" for r in RACE_LABELS)
     print(header)
     print("-" * len(header))
     true_cells = " | ".join(f"{true_dist[r]:<15.4f}" for r in RACE_LABELS)
-    print(f"{'TRUE (ground truth)':24s} | {true_cells}")
+    print(f"{'TRUE (ground truth)':30s} | {true_cells}")
     for label, m in results.items():
         pc = m["per_class"]
         cells = " | ".join(
             f"{pc[r]['weighted_share']:.4f} ({pc[r]['argmax_share']:.4f})"
             for r in RACE_LABELS
         )
-        print(f"{label:24s} | {cells}")
+        print(f"{label:30s} | {cells}")
 
 
 def evaluate_split(title: str, df: pl.DataFrame) -> dict[str, Any]:
@@ -471,7 +575,7 @@ def evaluate_split(title: str, df: pl.DataFrame) -> dict[str, Any]:
         results[label] = m
 
         print(
-            f"{label:24s} | Acc={m['accuracy']:.4f} MacroF1={m['macro_f1']:.4f} "
+            f"{label:30s} | Acc={m['accuracy']:.4f} MacroF1={m['macro_f1']:.4f} "
             f"AUROC={m['macro_auroc']:.4f} NLL={m['log_loss']:.4f} Brier={m['brier']:.4f} | "
             f"ShareMAE(CFPB={m['share_mae_weighted_cfpb']:.4f}, argmax={m['share_mae_argmax']:.4f}, "
             f"t80={m['share_mae_thresh80']:.4f}@{m['thresh80_coverage']:.1%}) | "

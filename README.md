@@ -7,7 +7,14 @@
   <a href="https://github.com/xiyanzhou/name2demo/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
 </p>
 
-`name2demo` is a Python package for estimating gender and US Census/OMB race/ethnicity probabilities from personal names and US geography. It bundles a 7.05 MB ONNX Transformer (`name2demo-v1`, 3.63M parameters) and a 576 KB 2020 US Census DHC Table P11 geographic lookup table (`assets/geo_census2020.bin`) executed in Rust (`tract-onnx` and Rayon). It runs offline with no PyTorch, TensorFlow, C++ ONNX Runtime, Census API key, or network downloads. Pass a Polars or pandas DataFrame, a file path (`.csv`, `.tsv`, `.parquet`, `.ndjson`, `.xlsx`, `.dta`), a single string, or run the `name2demo` CLI.
+`name2demo` is a Python package for estimating gender and US Census/OMB race/ethnicity probabilities from personal names, US geography, and optional demographic covariates. It runs offline in Rust (`tract-onnx` and Rayon) with no PyTorch, TensorFlow, C++ ONNX Runtime, or Census API key, bundling:
+
+- `assets/name2demo.onnx` (7.05 MB FP16-weight ONNX Transformer `name2demo-v1`, 3.63M parameters)
+- `assets/geo_census2020.bin` (576 KB 2020 US Census DHC Table P11: 52 states/DC/PR, 3,221 counties, 33,615 inhabited ZCTAs)
+- `assets/geo_tracts2020.bin.zlib` (1.07 MB compressed 2020 US Census PL 94-171 Table P4: 84,761 inhabited Census tracts)
+- `assets/geo_p12_2020.bin.zlib` (563 KB compressed 2020 US Census DHC Tables P12H-P12O: 53 US/state and 3,221 county Age x Sex x Race tables)
+
+Pass a Polars or pandas DataFrame, a file path (`.csv`, `.tsv`, `.parquet`, `.ndjson`, `.xlsx`, `.dta`), a single string, or run the `name2demo` CLI. For finer geography, `name2demo.fetch_geo()` downloads Census 2020 Block Group and Block tables on demand with no Census API key.
 
 ## Installation
 
@@ -37,23 +44,27 @@ Look up a single name or score a CSV, TSV, Parquet, Excel, or Stata file directl
 name2demo "Dr. María Elena De La Cruz Jr."
 name2demo --first Andrea --last Rossi
 name2demo "Maria Garcia" --zip 02138 --include-geo-level
+name2demo --first Maria --last Garcia --tract 37063000101 --age 30 --sex F --party DEM --include-geo-level
 name2demo --first Jordan --last Taylor --county 37063 --state NC
+name2demo --fetch-geo DC
 
 name2demo respondents.csv -o respondents_scored.csv
 name2demo voters.csv --auto-geo --include-geo-level -o voters_scored.csv
+name2demo voters.csv --auto-geo --age age --sex sex --party party --party-priors '{"dem":[0.32,0.75,0.45,0.43,0.44]}' -o voters_cov.csv
 name2demo authors.xlsx --full-name author_name -o authors_scored.csv
 name2demo panel.dta --first fname --last lname --gender-threshold 0.7 -o panel_scored.dta
 ```
 
 ### Files
 
-`predict_file` detects the file format and common name columns (`first_name`/`fname`, `last_name`/`lname`, `full_name`/`name`) automatically. Pass `zip`, `county`, `state`, or `auto_geo=True` for Neural-BIFSG / BISG inference:
+`predict_file` detects the file format and common name columns (`first_name`/`fname`, `last_name`/`lname`, `full_name`/`name`) automatically. Pass `zip`, `county`, `state`, `tract`, `block_group`, `block`, or `auto_geo=True` for Neural-BIFSG / BISG inference, and pass `age`, `sex`, or `party` explicitly when covariate conditioning is needed (`auto_geo=True` detects geographic columns only):
 
 ```python
 import name2demo
 
 df = name2demo.predict_file("survey.csv", output="survey_scored.csv")
 bifsg = name2demo.predict_file("voters.csv", auto_geo=True, include_geo_level=True)
+cov = name2demo.predict_file("voters.csv", auto_geo=True, age="age", sex="sex")
 pdf = name2demo.predict_file("panel.dta", first="fname", last="lname", return_pandas=True)
 ```
 
@@ -81,7 +92,7 @@ out = df.with_columns(
     r=pl.col("first").name2demo.predict_race("last", zip="zip", include_geo_level=True),
 )
 
-# Append flat output columns directly to a DataFrame (auto_geo detects zip/county/state)
+# Append flat output columns directly to a DataFrame (auto_geo detects zip/county/state/tract/block_group/block)
 out = df.name2demo.predict(first="first", last="last", auto_geo=True)
 ```
 
@@ -114,25 +125,59 @@ import name2demo
 name2demo.predict_gender("Ada")
 name2demo.predict_race("María", "García")
 name2demo.predict_race("María", "García", zip="02138", include_geo_level=True)
+name2demo.predict_race("María", "García", tract="37063000101", age=30, sex="F", include_geo_level=True)
 name2demo.predict("Smith, John A., Jr.", county="37063", state="NC")
-name2demo.lookup_geo(zip="02138")
-name2demo.geo_info()  # {'states': 52, 'counties': 3221, 'zctas': 33615, ...}
+name2demo.lookup_geo(tract="37063000101")
+name2demo.geo_info()
+# {'states': 52, 'counties': 3221, 'zctas': 33615, 'tracts': 84761, 'cached_block_states': [], 'source': 'US Census 2020 DHC P11/P12 & PL 94-171 P4'}
 name2demo.split_full_name("Dr. María Elena De La Cruz Jr.")  # ("maria", "de la cruz")
 ```
 
 ## Geographic priors (Neural-BIFSG and Neural-BISG)
 
-`assets/geo_census2020.bin` stores voting-age (18+) race and ethnicity counts from the 2020 US Census Demographic and Housing Characteristics (DHC) Summary File, Table P11 (identical on 18+ totals to PL 94-171 P4). It covers 52 states/DC/PR, 3,221 counties, and 33,615 inhabited 5-digit ZCTAs with no Census API key or runtime download.
+Three embedded tables run offline with no Census API key or runtime download:
 
-`lookup_geo(zip=..., county=..., state=...)` resolves each row in `zip -> county -> state -> none` order. The Rust parser accepts zero-padded strings, unpadded integers (`2138`), float-encoded strings (`"2138.0"`), ZIP+4 codes (`"02138-1234"`), 5-digit county FIPS (`"37063"`), Census GEOIDs, 3-digit intra-state county FIPS paired with a state (`county="063", state="NC"`), USPS state abbreviations, and full state names.
+- `assets/geo_census2020.bin` (576 KB): 2020 US Census DHC Table P11 (18+ voting-age counts, matching PL 94-171 Table P4) for 52 states/DC/PR, 3,221 counties, and 33,615 inhabited 5-digit ZCTAs.
+- `assets/geo_tracts2020.bin.zlib` (1.07 MB compressed): 2020 US Census PL 94-171 Table P4 for all 84,761 inhabited 11-digit Census tracts.
+- `assets/geo_p12_2020.bin.zlib` (563 KB compressed): 2020 US Census DHC Tables P12H-P12O (Age x Sex x Race) for 53 US/state records (23 age bins) and 3,221 counties (10 age bins).
 
-Passing `zip`, `county`, or `state` to `predict_race`, `predict`, or `predict_file` multiplies the `name2demo-v1` name likelihood ratio by the smoothed geographic prior:
+`lookup_geo(zip=..., county=..., state=..., tract=..., block_group=..., block=...)` resolves each row hierarchically in `block -> block_group -> tract -> zip -> county -> state -> none` order. The Rust parser accepts zero-padded strings, unpadded integers (`2138`, `6037207303`), float-encoded strings (`"2138.0"`), ZIP+4 codes (`"02138-1234"`), 5-digit county FIPS (`"37063"`), Census GEOID prefixes (`"1400000US37063000101"`), `wru`-style split fields (`county="063", state="NC"`, `tract="000101", county="37063"`, `block_group="1", tract="37063000101"`, `block="1001", tract="37063000101"`), USPS state abbreviations, and full state names.
+
+Passing `zip`, `county`, `state`, `tract`, `block_group`, `block`, `age`, `sex`, or `party` to `predict_race`, `predict`, or `predict_file` multiplies the `name2demo-v1` name likelihood ratio by the smoothed geographic and covariate likelihoods:
 
 - `(first, last)` with geography runs Neural-BIFSG.
 - `last` with geography runs Neural-BISG.
-- Geography without names returns geo-only probabilities (`predict_race(zip="02138")` or `predict_race(county=pl.col("county"))`).
-- Omitting all geographic options preserves the exact `name2demo-v1` probabilities and output columns.
-- `smoothing` (default `0.5`) shrinks small or zero-count cells toward the 2020 US 18+ prior (`PI_US_18PLUS`). `prior` accepts `"us_18plus"`, `"us_all"`, a 5-element sequence, or a dict for `[white, black, hispanic, api, other]`. `include_geo_level=True` adds a `geo_level` column (`"zip"`, `"county"`, `"state"`, or `"none"`).
+- Geography or covariates without names returns prior-based probabilities (`predict_race(zip="02138")` or `predict_race(tract="37063000101")` or `predict_race(age=30, sex="F")`).
+- Omitting all geographic, covariate, and prior options preserves the exact `name2demo-v1` probabilities and output columns.
+- `smoothing` (default `0.5`) shrinks small or zero-count cells toward the 2020 US 18+ prior (`PI_US_18PLUS`). `prior` accepts `"us_18plus"`, `"us_all"`, a 5-element sequence, or a dict for `[white, black, hispanic, api, other]`. `include_geo_level=True` adds a `geo_level` column (`"block"`, `"block_group"`, `"tract"`, `"zip"`, `"county"`, `"state"`, or `"none"`).
+
+### Block Group and Block support (zero API key)
+
+Block Group (`12`-digit FIPS) and Block (`15`-digit FIPS) lookups use compact per-state `.n2dblk` files (`N2DBLK01`) stored in `~/.cache/name2demo/geo/<fips>.n2dblk` (override with `$NAME2DEMO_GEO_CACHE` or `cache_dir`). No Census API key is required:
+
+- `name2demo.fetch_geo(states, level="block")`: streams `<st>geo2020.pl` and `<st>000022020.pl` via HTTP Range requests from the US Census 2020 PL 94-171 archives (`states` accepts postal codes like `"DC"`, FIPS codes, state names, lists, or `"all"`). Verified live against `DC`: `fetch_geo("DC")` writes `11.n2dblk` (`101,204` bytes) containing `562` block groups and `4,497` blocks.
+- `auto_fetch=True` (or `--fetch-geo` on the CLI): downloads missing state `.n2dblk` files on demand when `block` or `block_group` inputs are passed.
+- `name2demo.register_geo_table(state, data, geoid_col="geoid")` and `name2demo.geo_cache_info()`: build and register a `.n2dblk` cache table directly from an in-memory Polars/pandas DataFrame or dict, and inspect cached state files, byte sizes, and record counts.
+
+```python
+import name2demo
+
+# Fetch DC 2020 Census PL 94-171 block groups and blocks (no API key required)
+name2demo.fetch_geo("DC")
+name2demo.geo_cache_info()
+
+# Or download missing state caches automatically during inference
+name2demo.predict_race("Maria", "Garcia", block="110010001011000", auto_fetch=True, include_geo_level=True)
+```
+
+### Age, sex, and party covariates
+
+- `age` (`0..=125`) and `sex` (`"F"`/`"female"`/`1`, `"M"`/`"male"`/`0`; `"U"`/empty/null omitted) multiply by `L(age, sex | race, geo)` from the embedded Census 2020 `P12H-P12O` tables, resolving `County (10 age bins) -> State (23 age bins) -> US National (23 age bins)` with a `1e-4` per-race floor. They also work without geography via US National P12.
+- `party` (`"DEM"`, `"REP"`, `"IND"`/`"UNA"`/`"NPA"`, and full names) multiplies by `P(party | race)` using built-in US empirical registered-voter likelihoods (`[white, black, hispanic, api, other]`: `[0.32, 0.75, 0.45, 0.43, 0.44]` for `dem`, `[0.41, 0.05, 0.21, 0.20, 0.22]` for `rep`, `[0.27, 0.20, 0.34, 0.37, 0.34]` for `ind`). Pass `party_priors` (dict mapping lowercase party names to 5 positive floats or race dicts, or `--party-priors` JSON on the CLI) to supply custom likelihoods.
+- Covariates are always explicit: `auto_geo=True` detects geographic columns only and never silently conditions on `age`, `sex`, or `party`.
+
+> [!WARNING]
+> Do not condition on `party` when partisan registration, vote choice, political donations, or other party-linked behaviors are the downstream outcome or correlate of interest. Conditioning race proxies on a variable correlated with the outcome induces endogeneity and collider bias. Keep `party` for settings where downstream outcomes are unrelated to party registration (for example, clinical or consumer audits), or compare results with and without `party`.
 
 ## Fair-lending and wru audit helpers
 
@@ -170,9 +215,9 @@ Metrics below are weighted to 2020 US national demographic priors:
 | Tzioumis (2018) HMDA external OOD (`n = 4,250` / unseen `357`) | `first_only` race | Top-1 agreement 96.86% (strictly unseen 94.59%), API R² 0.898 |
 | `nomquamgender` external OOD (`Top-50k`) | `first_only` gender | Top-1 agreement 96.64%, R² 0.935, MAE 0.0458 |
 
-### Geographic fusion (NCSBE Durham and Alamance)
+### Geographic fusion and covariates (NCSBE Durham and Alamance)
 
-Evaluated on North Carolina State Board of Elections (NCSBE) voter rolls for Durham County (`37063`) and Alamance County (`37001`), using both the strictly unseen name holdout (`n = 1,750`, zero overlap with `name2demo-v1` training or validation names; 91.1% ZCTA match, 8.9% county fallback) and a stratified sample of all eligible voters (`n = 50,000`; 89.2% ZCTA match, 10.8% county fallback). Unlike the national prior-weighted table above, these counts reflect the unweighted local demographics (28.3% Black on unseen and 26.9% on 50k vs. 12.1% US national prior), so name-only models underpredict local Black share until geographic priors shift the baseline.
+Evaluated on North Carolina State Board of Elections (NCSBE) voter rolls for Durham County (`37063`) and Alamance County (`37001`), using both the strictly unseen name holdout (`n = 1,750`, zero overlap with `name2demo-v1` training or validation names; 91.1% ZCTA match, 8.9% county fallback) and a stratified sample of all eligible voters (`n = 50,000`; 89.2% ZCTA match, 10.8% county fallback). Unlike the national prior-weighted table above, these counts reflect the unweighted local demographics (28.3% Black on unseen and 26.9% on 50k vs. 12.1% US national prior), so name-only models underpredict local Black share until geographic priors shift the baseline. Adding Census P12 `age` + `sex` improves log-loss, AUROC, and CFPB weighted share MAE (halving `CFPB Share MAE` from `0.0154` to `0.0079` on `strict_unseen` and from `0.0186` to `0.0078` on `all_voters`), while `party` adds signal only when downstream outcomes do not depend on political affiliation.
 
 Strictly unseen names holdout (`n = 1,750`):
 
@@ -185,6 +230,10 @@ Strictly unseen names holdout (`n = 1,750`):
 | `neural_bisg_last_zip` | 66.17% | 0.4978 | 0.8050 | 0.8247 | 0.4519 | 0.0083 | 0.0336 |
 | `neural_bifsg_county` | 72.11% | 0.5626 | 0.8446 | 0.7181 | 0.3816 | 0.0163 | 0.0185 |
 | `neural_bifsg_zip` | 73.09% | 0.5654 | 0.8478 | 0.7092 | 0.3745 | 0.0154 | 0.0165 |
+| `neural_bifsg_zip_sex` | 73.31% | 0.5650 | 0.8475 | 0.7078 | 0.3733 | 0.0155 | 0.0146 |
+| `neural_bifsg_zip_age` | 73.26% | 0.5650 | 0.8592 | 0.7022 | 0.3744 | 0.0079 | 0.0235 |
+| `neural_bifsg_zip_age_sex` | 73.60% | 0.5664 | 0.8585 | 0.7007 | 0.3726 | 0.0079 | 0.0235 |
+| `neural_bifsg_zip_age_sex_party` | 76.86% | 0.5876 | 0.8770 | 0.6406 | 0.3326 | 0.0111 | 0.0135 |
 
 Stratified all eligible voters (`n = 50,000`):
 
@@ -197,6 +246,12 @@ Stratified all eligible voters (`n = 50,000`):
 | `neural_bisg_last_zip` | 73.11% | 0.5848 | 0.8394 | 0.6865 | 0.3735 | 0.0256 | 0.0125 |
 | `neural_bifsg_county` | 79.07% | 0.6302 | 0.8834 | 0.5748 | 0.3044 | 0.0198 | 0.0142 |
 | `neural_bifsg_zip` | 79.74% | 0.6324 | 0.8840 | 0.5651 | 0.2966 | 0.0186 | 0.0119 |
+| `neural_bifsg_zip_sex` | 79.77% | 0.6333 | 0.8840 | 0.5649 | 0.2964 | 0.0185 | 0.0118 |
+| `neural_bifsg_zip_age` | 80.03% | 0.6315 | 0.8916 | 0.5551 | 0.2930 | 0.0079 | 0.0221 |
+| `neural_bifsg_zip_age_sex` | 80.06% | 0.6309 | 0.8914 | 0.5549 | 0.2927 | 0.0078 | 0.0222 |
+| `neural_bifsg_zip_age_sex_party` | 82.21% | 0.6446 | 0.9025 | 0.5130 | 0.2640 | 0.0139 | 0.0110 |
+
+Live Census PL 94-171 fetch check (`name2demo.fetch_geo("DC")`): downloaded `11.n2dblk` (`101,204` bytes, `562` block groups, `4,497` blocks), matching `lookup_geo` and `predict_race` at tract (`11001000101`, `pop18 = 1,288`), block group (`110010001011`), and block (`110010001011000`, `pop18 = 579`) resolution with no API key.
 
 ### CPU throughput
 

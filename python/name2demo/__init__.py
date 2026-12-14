@@ -1,16 +1,21 @@
-"""name2demo: Pure-Rust and Polars/pandas demographic inference from names and geography.
+"""name2demo: Pure-Rust and Polars/pandas demographic inference from names, geography, and covariates.
 
 Bundles the `name2demo-v1` Transformer (6 layers, 3.63M params, 7.05 MB FP16 ONNX,
-4096-token Unigram vocabulary) and embedded 2020 US Census DHC Table P11 geographic priors
-(52 states/DC/PR, 3,221 counties, 33,615 inhabited 5-digit ZCTAs) executed in pure
-Rust (`tract-onnx` and Rayon).
+4096-token Unigram vocabulary) alongside embedded 2020 US Census tables in Rust
+(`tract-onnx` and Rayon):
+- 52 states/DC/PR, 3,221 counties, and 33,615 inhabited 5-digit ZCTAs (`geo_census2020.bin`)
+- 84,761 inhabited Census tracts (`geo_tracts2020.bin.zlib`)
+- 53 US/state and 3,221 county P12H-P12O Age x Sex x Race tables (`geo_p12_2020.bin.zlib`)
+
+Block Group and Block priors stream on demand from US Census 2020 PL 94-171 via
+`fetch_geo()` with no Census API key.
 
 Quick examples:
     >>> import polars as pl
     >>> import name2demo
     >>> name2demo.predict_gender("Ada")
     >>> name2demo.predict_race("Maria", "Garcia")
-    >>> name2demo.predict_race("Maria", "Garcia", zip="02138")
+    >>> name2demo.predict_race("Maria", "Garcia", tract="37063000101", age=30, sex="F")
     >>> df = pl.DataFrame({"first": ["Ada", "José"], "last": ["Lovelace", "Nuñez"]})
     >>> df.with_columns(
     ...     gender=name2demo.predict_gender(pl.col("first")),
@@ -20,7 +25,8 @@ Quick examples:
 Social-science best practice:
     Prefer the calibrated probability columns (`prob_female`, `prob_white`, `prob_black`,
     `prob_hispanic`, `prob_api`, `prob_other`) for weighted regressions and group aggregations
-    rather than hard argmax labels.
+    instead of hard argmax labels. Do not condition on `party` when party registration or
+    voting behavior is a downstream outcome.
 """
 
 from __future__ import annotations
@@ -32,6 +38,13 @@ from typing import Any
 import polars as pl
 
 from name2demo import _name2demo as _rust
+from name2demo._fetch import (
+    _effective_cache_dir,
+    ensure_geo_cache_for_inputs,
+    fetch_geo,
+    geo_cache_info,
+    register_geo_table,
+)
 from name2demo._io import predict_file
 from name2demo._pandas import (
     is_pandas_series,
@@ -48,12 +61,14 @@ from name2demo._polars import (
     _eval_series_expr,
     _scalar_geo_to_opt_str,
     _scalar_name_to_opt_str,
+    _uses_bifsg,
     is_sequence_like as _is_sequence_like,
     lookup_geo_expr,
     normalize_name_expr,
     predict_both_expr,
     predict_gender_expr,
     predict_race_expr,
+    resolve_party_priors,
     resolve_prior,
     split_full_name_expr,
     validate_smoothing,
@@ -157,13 +172,16 @@ def engine_info() -> str:
 
 
 def geo_info() -> dict[str, Any]:
-    """Return counts and metadata for the embedded 2020 US Census geographic priors."""
-    states, counties, zctas = _rust.geo_info_py()
+    """Return counts and metadata for embedded 2020 US Census tables and cached block states."""
+    states, counties, zctas, tracts = _rust.geo_info_py()
+    cache_info = geo_cache_info(_effective_cache_dir())
     return {
         "states": states,
         "counties": counties,
         "zctas": zctas,
-        "source": "US Census 2020 DHC Table P11 (18+)",
+        "tracts": tracts,
+        "cached_block_states": sorted(cache_info["states"].keys()),
+        "source": "US Census 2020 DHC P11/P12 & PL 94-171 P4",
     }
 
 
@@ -214,41 +232,107 @@ def lookup_geo(
     zip: Any = None,
     county: Any = None,
     state: Any = None,
+    tract: Any = None,
+    block_group: Any = None,
+    block: Any = None,
+    *,
+    auto_fetch: bool = False,
 ) -> Any:
-    """Look up embedded 2020 US Census 18+ geographic racial/ethnic composition.
+    """Look up 2020 US Census 18+ geographic racial/ethnic composition.
 
-    Resolves hierarchically ``zip -> county -> state -> none``. Supports `str`, `int`,
-    `float`, `Sequence`, `pl.Expr`, `pl.Series`, and `pd.Series`.
+    Resolves hierarchically ``block -> block_group -> tract -> zip -> county -> state -> none``.
+    Supports `str`, `int`, `float`, `Sequence`, `pl.Expr`, `pl.Series`, and `pd.Series`.
     """
-    if zip is None and county is None and state is None:
-        return _rust.lookup_geo_scalar(zip=None, county=None, state=None)
+    all_geo = (zip, county, state, tract, block_group, block)
+    if all(x is None for x in all_geo):
+        return _rust.lookup_geo_scalar()
 
-    if any(isinstance(x, pl.Expr) for x in (zip, county, state)):
-        return lookup_geo_expr(zip=zip, county=county, state=state)
+    if any(isinstance(x, pl.Expr) for x in all_geo):
+        return lookup_geo_expr(
+            zip=zip,
+            county=county,
+            state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            auto_fetch=auto_fetch,
+        )
 
-    if any(isinstance(x, pl.Series) for x in (zip, county, state)):
+    if any(isinstance(x, pl.Series) for x in all_geo):
+        if auto_fetch and (block is not None or block_group is not None):
+            ensure_geo_cache_for_inputs(
+                state=state,
+                county=county,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+            )
         return _eval_series_columns(
-            [("zip", zip), ("county", county), ("state", state)],
-            lambda cols: lookup_geo_expr(cols["zip"], cols["county"], cols["state"]),
+            [
+                ("zip", zip),
+                ("county", county),
+                ("state", state),
+                ("tract", tract),
+                ("block_group", block_group),
+                ("block", block),
+            ],
+            lambda cols: lookup_geo_expr(
+                cols["zip"],
+                cols["county"],
+                cols["state"],
+                cols["tract"],
+                cols["block_group"],
+                cols["block"],
+            ),
             default_name="geo",
         )
 
-    if any(is_pandas_series(x) for x in (zip, county, state)):
-        return lookup_geo_pandas(zip=zip, county=county, state=state)
+    if any(is_pandas_series(x) for x in all_geo):
+        return lookup_geo_pandas(
+            zip=zip,
+            county=county,
+            state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            auto_fetch=auto_fetch,
+        )
 
-    if any(_is_sequence_like(x) for x in (zip, county, state)):
-        target_len = _sequence_target_len(zip, county, state)
+    if any(_is_sequence_like(x) for x in all_geo):
+        if auto_fetch and (block is not None or block_group is not None):
+            ensure_geo_cache_for_inputs(
+                state=state,
+                county=county,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+            )
+        target_len = _sequence_target_len(*all_geo)
         cols = _rust.lookup_geo_batch_py(
             zip=_geo_seq_or_scalar_to_batch(zip, target_len),
             county=_geo_seq_or_scalar_to_batch(county, target_len),
             state=_geo_seq_or_scalar_to_batch(state, target_len),
+            tract=_geo_seq_or_scalar_to_batch(tract, target_len),
+            block_group=_geo_seq_or_scalar_to_batch(block_group, target_len),
+            block=_geo_seq_or_scalar_to_batch(block, target_len),
         )
         return _cols_dict_to_row_dicts(cols)
 
+    if auto_fetch and (block is not None or block_group is not None):
+        ensure_geo_cache_for_inputs(
+            state=state,
+            county=county,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+        )
     return _rust.lookup_geo_scalar(
         zip=_scalar_geo_to_opt_str(zip),
         county=_scalar_geo_to_opt_str(county),
         state=_scalar_geo_to_opt_str(state),
+        tract=_scalar_geo_to_opt_str(tract),
+        block_group=_scalar_geo_to_opt_str(block_group),
+        block=_scalar_geo_to_opt_str(block),
     )
 
 
@@ -373,9 +457,17 @@ def predict_race(
     zip: Any = None,
     county: Any = None,
     state: Any = None,
+    tract: Any = None,
+    block_group: Any = None,
+    block: Any = None,
+    age: Any = None,
+    sex: Any = None,
+    party: Any = None,
     prior: Any = None,
     smoothing: float | None = None,
     include_geo_level: bool = False,
+    party_priors: Any = None,
+    auto_fetch: bool = False,
 ) -> Any:
     """Predict US race/ethnicity probabilities and label from personal name(s) and/or geography.
 
@@ -384,8 +476,9 @@ def predict_race(
     - `predict_race("Maria", "Garcia")` or `predict_race(first="Maria", last="Garcia")`
     - `predict_race(first="Maria")` (first-name-only)
     - `predict_race(full_name="Dr. María De La Cruz")` (auto-split full name)
-    - Neural-BIFSG / BISG: pass `zip`, `county`, `state`, `prior`, `smoothing`, `include_geo_level`
-    - Geo-only: `predict_race(county=pl.col("county"))` or `predict_race(zip="02138")`
+    - Neural-BIFSG / BISG: pass `zip`, `county`, `state`, `tract`, `block_group`, `block`,
+      `age`, `sex`, `party`, `prior`, `party_priors`, `smoothing`, `include_geo_level`, `auto_fetch`
+    - Geo-only: `predict_race(county=pl.col("county"))` or `predict_race(tract="37063000101")`
     - Works identically with `pl.Expr`, `pl.Series`, `pd.Series`, `str`/`int`, and `list`.
     """
     if full_name is not None and (
@@ -397,16 +490,36 @@ def predict_race(
 
     resolved_prior = resolve_prior(prior)
     resolved_smoothing = validate_smoothing(smoothing)
-    use_geo = (
-        any(
-            x is not None
-            for x in (zip, county, state, resolved_prior, resolved_smoothing)
-        )
-        or bool(include_geo_level)
+    resolved_party_priors = resolve_party_priors(party_priors)
+    use_geo = _uses_bifsg(
+        zip=zip,
+        county=county,
+        state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
+        age=age,
+        sex=sex,
+        party=party,
+        resolved_prior=resolved_prior,
+        resolved_smoothing=resolved_smoothing,
+        resolved_party_priors=resolved_party_priors,
+        include_geo_level=include_geo_level,
     )
 
     if full_name is not None:
-        all_inputs = (full_name, zip, county, state)
+        all_inputs = (
+            full_name,
+            zip,
+            county,
+            state,
+            tract,
+            block_group,
+            block,
+            age,
+            sex,
+            party,
+        )
         if any(isinstance(x, pl.Expr) for x in all_inputs):
             return predict_race_expr(
                 full_name,
@@ -415,17 +528,39 @@ def predict_race(
                 zip=zip,
                 county=county,
                 state=state,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+                age=age,
+                sex=sex,
+                party=party,
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=include_geo_level,
+                party_priors=resolved_party_priors,
+                auto_fetch=auto_fetch,
             )
         if any(isinstance(x, pl.Series) for x in all_inputs):
+            if auto_fetch and (block is not None or block_group is not None):
+                ensure_geo_cache_for_inputs(
+                    state=state,
+                    county=county,
+                    tract=tract,
+                    block_group=block_group,
+                    block=block,
+                )
             return _eval_series_columns(
                 [
                     ("full_name", full_name),
                     ("zip", zip),
                     ("county", county),
                     ("state", state),
+                    ("tract", tract),
+                    ("block_group", block_group),
+                    ("block", block),
+                    ("age", age),
+                    ("sex", sex),
+                    ("party", party),
                 ],
                 lambda cols: predict_race_expr(
                     cols["full_name"],
@@ -434,9 +569,16 @@ def predict_race(
                     zip=cols["zip"],
                     county=cols["county"],
                     state=cols["state"],
+                    tract=cols["tract"],
+                    block_group=cols["block_group"],
+                    block=cols["block"],
+                    age=cols["age"],
+                    sex=cols["sex"],
+                    party=cols["party"],
                     prior=resolved_prior,
                     smoothing=resolved_smoothing,
                     include_geo_level=include_geo_level,
+                    party_priors=resolved_party_priors,
                 ),
             )
         if any(is_pandas_series(x) for x in all_inputs):
@@ -446,11 +588,27 @@ def predict_race(
                 zip=zip,
                 county=county,
                 state=state,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+                age=age,
+                sex=sex,
+                party=party,
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=include_geo_level,
+                party_priors=resolved_party_priors,
+                auto_fetch=auto_fetch,
             )
         if any(_is_sequence_like(x) for x in all_inputs):
+            if auto_fetch and (block is not None or block_group is not None):
+                ensure_geo_cache_for_inputs(
+                    state=state,
+                    county=county,
+                    tract=tract,
+                    block_group=block_group,
+                    block=block,
+                )
             target_len = _sequence_target_len(*all_inputs)
             fn_arg = _name_seq_or_scalar_to_batch(full_name, target_len)
             if use_geo:
@@ -459,9 +617,16 @@ def predict_race(
                     zip=_geo_seq_or_scalar_to_batch(zip, target_len),
                     county=_geo_seq_or_scalar_to_batch(county, target_len),
                     state=_geo_seq_or_scalar_to_batch(state, target_len),
+                    tract=_geo_seq_or_scalar_to_batch(tract, target_len),
+                    block_group=_geo_seq_or_scalar_to_batch(block_group, target_len),
+                    block=_geo_seq_or_scalar_to_batch(block, target_len),
+                    age=_geo_seq_or_scalar_to_batch(age, target_len),
+                    sex=_geo_seq_or_scalar_to_batch(sex, target_len),
+                    party=_geo_seq_or_scalar_to_batch(party, target_len),
                     prior=resolved_prior,
                     smoothing=resolved_smoothing,
                     include_geo_level=bool(include_geo_level),
+                    party_priors=resolved_party_priors,
                 )
             else:
                 cols = _rust.predict_race_batch_py(full_name=fn_arg)
@@ -474,14 +639,29 @@ def predict_race(
             ]
         if isinstance(full_name, str):
             if use_geo:
+                if auto_fetch and (block is not None or block_group is not None):
+                    ensure_geo_cache_for_inputs(
+                        state=state,
+                        county=county,
+                        tract=tract,
+                        block_group=block_group,
+                        block=block,
+                    )
                 row = _rust.predict_race_scalar(
                     full_name=full_name,
                     zip=_scalar_geo_to_opt_str(zip),
                     county=_scalar_geo_to_opt_str(county),
                     state=_scalar_geo_to_opt_str(state),
+                    tract=_scalar_geo_to_opt_str(tract),
+                    block_group=_scalar_geo_to_opt_str(block_group),
+                    block=_scalar_geo_to_opt_str(block),
+                    age=_scalar_geo_to_opt_str(age),
+                    sex=_scalar_geo_to_opt_str(sex),
+                    party=_scalar_geo_to_opt_str(party),
                     prior=resolved_prior,
                     smoothing=resolved_smoothing,
                     include_geo_level=bool(include_geo_level),
+                    party_priors=resolved_party_priors,
                 )
             else:
                 row = _rust.predict_race_scalar(full_name=full_name)
@@ -499,7 +679,19 @@ def predict_race(
     else:
         resolved_first, resolved_last = first, last
 
-    all_inputs = (resolved_first, resolved_last, zip, county, state)
+    all_inputs = (
+        resolved_first,
+        resolved_last,
+        zip,
+        county,
+        state,
+        tract,
+        block_group,
+        block,
+        age,
+        sex,
+        party,
+    )
 
     if all(x is None for x in all_inputs):
         if not use_geo:
@@ -508,12 +700,10 @@ def predict_race(
             _rust.predict_race_scalar(
                 first=None,
                 last=None,
-                zip=None,
-                county=None,
-                state=None,
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=bool(include_geo_level),
+                party_priors=resolved_party_priors,
             ),
             label_key="race",
             conf_key="confidence",
@@ -521,6 +711,23 @@ def predict_race(
         )
 
     if any(isinstance(x, pl.Expr) for x in all_inputs):
+        expr_kw = {
+            "threshold": threshold,
+            "zip": zip,
+            "county": county,
+            "state": state,
+            "tract": tract,
+            "block_group": block_group,
+            "block": block,
+            "age": age,
+            "sex": sex,
+            "party": party,
+            "prior": resolved_prior,
+            "smoothing": resolved_smoothing,
+            "include_geo_level": include_geo_level,
+            "party_priors": resolved_party_priors,
+            "auto_fetch": auto_fetch,
+        }
         if not use_geo:
             if resolved_first is not None and resolved_last is not None:
                 return predict_race_expr(resolved_first, resolved_last, threshold=threshold)
@@ -530,48 +737,13 @@ def predict_race(
                 resolved_first, pl.lit(None, dtype=pl.String), threshold=threshold
             )
         if resolved_first is None and resolved_last is None:
-            return predict_race_expr(
-                threshold=threshold,
-                zip=zip,
-                county=county,
-                state=state,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=include_geo_level,
-            )
+            return predict_race_expr(**expr_kw)
         if resolved_first is not None and resolved_last is not None:
-            return predict_race_expr(
-                resolved_first,
-                resolved_last,
-                threshold=threshold,
-                zip=zip,
-                county=county,
-                state=state,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=include_geo_level,
-            )
+            return predict_race_expr(resolved_first, resolved_last, **expr_kw)
         if resolved_last is not None:
-            return predict_race_expr(
-                resolved_last,
-                threshold=threshold,
-                zip=zip,
-                county=county,
-                state=state,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=include_geo_level,
-            )
+            return predict_race_expr(resolved_last, **expr_kw)
         return predict_race_expr(
-            resolved_first,
-            pl.lit(None, dtype=pl.String),
-            threshold=threshold,
-            zip=zip,
-            county=county,
-            state=state,
-            prior=resolved_prior,
-            smoothing=resolved_smoothing,
-            include_geo_level=include_geo_level,
+            resolved_first, pl.lit(None, dtype=pl.String), **expr_kw
         )
 
     if any(isinstance(x, pl.Series) for x in all_inputs):
@@ -596,6 +768,14 @@ def predict_race(
                 lambda x, y: predict_race_expr(x, y, threshold=threshold),
                 other=empty_last,
             )
+        if auto_fetch and (block is not None or block_group is not None):
+            ensure_geo_cache_for_inputs(
+                state=state,
+                county=county,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+            )
         return _eval_series_columns(
             [
                 ("first", resolved_first),
@@ -603,6 +783,12 @@ def predict_race(
                 ("zip", zip),
                 ("county", county),
                 ("state", state),
+                ("tract", tract),
+                ("block_group", block_group),
+                ("block", block),
+                ("age", age),
+                ("sex", sex),
+                ("party", party),
             ],
             lambda cols: predict_race_expr(
                 first=None if resolved_first is None else cols["first"],
@@ -611,9 +797,16 @@ def predict_race(
                 zip=cols["zip"] if use_geo else None,
                 county=cols["county"] if use_geo else None,
                 state=cols["state"] if use_geo else None,
+                tract=cols["tract"] if use_geo else None,
+                block_group=cols["block_group"] if use_geo else None,
+                block=cols["block"] if use_geo else None,
+                age=cols["age"] if use_geo else None,
+                sex=cols["sex"] if use_geo else None,
+                party=cols["party"] if use_geo else None,
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=include_geo_level,
+                party_priors=resolved_party_priors,
             ),
         )
 
@@ -625,12 +818,28 @@ def predict_race(
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             prior=resolved_prior,
             smoothing=resolved_smoothing,
             include_geo_level=include_geo_level,
+            party_priors=resolved_party_priors,
+            auto_fetch=auto_fetch,
         )
 
     if any(_is_sequence_like(x) for x in all_inputs):
+        if auto_fetch and (block is not None or block_group is not None):
+            ensure_geo_cache_for_inputs(
+                state=state,
+                county=county,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+            )
         target_len = _sequence_target_len(*all_inputs)
         f_arg = _name_seq_or_scalar_to_batch(resolved_first, target_len)
         if resolved_first is not None and resolved_last is None:
@@ -645,9 +854,16 @@ def predict_race(
                 zip=_geo_seq_or_scalar_to_batch(zip, target_len),
                 county=_geo_seq_or_scalar_to_batch(county, target_len),
                 state=_geo_seq_or_scalar_to_batch(state, target_len),
+                tract=_geo_seq_or_scalar_to_batch(tract, target_len),
+                block_group=_geo_seq_or_scalar_to_batch(block_group, target_len),
+                block=_geo_seq_or_scalar_to_batch(block, target_len),
+                age=_geo_seq_or_scalar_to_batch(age, target_len),
+                sex=_geo_seq_or_scalar_to_batch(sex, target_len),
+                party=_geo_seq_or_scalar_to_batch(party, target_len),
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=bool(include_geo_level),
+                party_priors=resolved_party_priors,
             )
         else:
             cols = _rust.predict_race_batch_py(first=f_arg, last=l_arg)
@@ -663,15 +879,30 @@ def predict_race(
         resolved_last is None or isinstance(resolved_last, str)
     ):
         if use_geo:
+            if auto_fetch and (block is not None or block_group is not None):
+                ensure_geo_cache_for_inputs(
+                    state=state,
+                    county=county,
+                    tract=tract,
+                    block_group=block_group,
+                    block=block,
+                )
             row = _rust.predict_race_scalar(
                 first=resolved_first,
                 last=resolved_last,
                 zip=_scalar_geo_to_opt_str(zip),
                 county=_scalar_geo_to_opt_str(county),
                 state=_scalar_geo_to_opt_str(state),
+                tract=_scalar_geo_to_opt_str(tract),
+                block_group=_scalar_geo_to_opt_str(block_group),
+                block=_scalar_geo_to_opt_str(block),
+                age=_scalar_geo_to_opt_str(age),
+                sex=_scalar_geo_to_opt_str(sex),
+                party=_scalar_geo_to_opt_str(party),
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=bool(include_geo_level),
+                party_priors=resolved_party_priors,
             )
         else:
             row = _rust.predict_race_scalar(first=resolved_first, last=resolved_last)
@@ -696,11 +927,19 @@ def predict(
     zip: Any = None,
     county: Any = None,
     state: Any = None,
+    tract: Any = None,
+    block_group: Any = None,
+    block: Any = None,
+    age: Any = None,
+    sex: Any = None,
+    party: Any = None,
     prior: Any = None,
     smoothing: float | None = None,
     include_geo_level: bool = False,
+    party_priors: Any = None,
+    auto_fetch: bool = False,
 ) -> Any:
-    """Predict BOTH gender and US race/ethnicity in a single deduplicated Rust pass.
+    """Predict gender and US race/ethnicity in a single deduplicated Rust pass.
 
     Call patterns:
     - `predict("Ada Lovelace")` or `predict(full_name="Ada Lovelace")` (auto-split full name)
@@ -722,12 +961,21 @@ def predict(
 
     resolved_prior = resolve_prior(prior)
     resolved_smoothing = validate_smoothing(smoothing)
-    use_geo = (
-        any(
-            x is not None
-            for x in (zip, county, state, resolved_prior, resolved_smoothing)
-        )
-        or bool(include_geo_level)
+    resolved_party_priors = resolve_party_priors(party_priors)
+    use_geo = _uses_bifsg(
+        zip=zip,
+        county=county,
+        state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
+        age=age,
+        sex=sex,
+        party=party,
+        resolved_prior=resolved_prior,
+        resolved_smoothing=resolved_smoothing,
+        resolved_party_priors=resolved_party_priors,
+        include_geo_level=include_geo_level,
     )
 
     def _apply_both(r: dict[str, Any]) -> dict[str, Any]:
@@ -740,7 +988,18 @@ def predict(
         return r
 
     if full_name is not None:
-        all_inputs = (full_name, zip, county, state)
+        all_inputs = (
+            full_name,
+            zip,
+            county,
+            state,
+            tract,
+            block_group,
+            block,
+            age,
+            sex,
+            party,
+        )
         if any(isinstance(x, pl.Expr) for x in all_inputs):
             return predict_both_expr(
                 full_name,
@@ -750,17 +1009,39 @@ def predict(
                 zip=zip,
                 county=county,
                 state=state,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+                age=age,
+                sex=sex,
+                party=party,
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=include_geo_level,
+                party_priors=resolved_party_priors,
+                auto_fetch=auto_fetch,
             )
         if any(isinstance(x, pl.Series) for x in all_inputs):
+            if auto_fetch and (block is not None or block_group is not None):
+                ensure_geo_cache_for_inputs(
+                    state=state,
+                    county=county,
+                    tract=tract,
+                    block_group=block_group,
+                    block=block,
+                )
             return _eval_series_columns(
                 [
                     ("full_name", full_name),
                     ("zip", zip),
                     ("county", county),
                     ("state", state),
+                    ("tract", tract),
+                    ("block_group", block_group),
+                    ("block", block),
+                    ("age", age),
+                    ("sex", sex),
+                    ("party", party),
                 ],
                 lambda cols: predict_both_expr(
                     cols["full_name"],
@@ -770,9 +1051,16 @@ def predict(
                     zip=cols["zip"],
                     county=cols["county"],
                     state=cols["state"],
+                    tract=cols["tract"],
+                    block_group=cols["block_group"],
+                    block=cols["block"],
+                    age=cols["age"],
+                    sex=cols["sex"],
+                    party=cols["party"],
                     prior=resolved_prior,
                     smoothing=resolved_smoothing,
                     include_geo_level=include_geo_level,
+                    party_priors=resolved_party_priors,
                 ),
             )
         if any(is_pandas_series(x) for x in all_inputs):
@@ -783,11 +1071,27 @@ def predict(
                 zip=zip,
                 county=county,
                 state=state,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+                age=age,
+                sex=sex,
+                party=party,
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=include_geo_level,
+                party_priors=resolved_party_priors,
+                auto_fetch=auto_fetch,
             )
         if any(_is_sequence_like(x) for x in all_inputs):
+            if auto_fetch and (block is not None or block_group is not None):
+                ensure_geo_cache_for_inputs(
+                    state=state,
+                    county=county,
+                    tract=tract,
+                    block_group=block_group,
+                    block=block,
+                )
             target_len = _sequence_target_len(*all_inputs)
             fn_arg = _name_seq_or_scalar_to_batch(full_name, target_len)
             if use_geo:
@@ -796,30 +1100,64 @@ def predict(
                     zip=_geo_seq_or_scalar_to_batch(zip, target_len),
                     county=_geo_seq_or_scalar_to_batch(county, target_len),
                     state=_geo_seq_or_scalar_to_batch(state, target_len),
+                    tract=_geo_seq_or_scalar_to_batch(tract, target_len),
+                    block_group=_geo_seq_or_scalar_to_batch(block_group, target_len),
+                    block=_geo_seq_or_scalar_to_batch(block, target_len),
+                    age=_geo_seq_or_scalar_to_batch(age, target_len),
+                    sex=_geo_seq_or_scalar_to_batch(sex, target_len),
+                    party=_geo_seq_or_scalar_to_batch(party, target_len),
                     prior=resolved_prior,
                     smoothing=resolved_smoothing,
                     include_geo_level=bool(include_geo_level),
+                    party_priors=resolved_party_priors,
                 )
             else:
                 cols = _rust.predict_both_batch_py(full_name=fn_arg)
             return [_apply_both(r) for r in _cols_dict_to_row_dicts(cols)]
         if isinstance(full_name, str):
             if use_geo:
+                if auto_fetch and (block is not None or block_group is not None):
+                    ensure_geo_cache_for_inputs(
+                        state=state,
+                        county=county,
+                        tract=tract,
+                        block_group=block_group,
+                        block=block,
+                    )
                 row = _rust.predict_both_scalar(
                     full_name=full_name,
                     zip=_scalar_geo_to_opt_str(zip),
                     county=_scalar_geo_to_opt_str(county),
                     state=_scalar_geo_to_opt_str(state),
+                    tract=_scalar_geo_to_opt_str(tract),
+                    block_group=_scalar_geo_to_opt_str(block_group),
+                    block=_scalar_geo_to_opt_str(block),
+                    age=_scalar_geo_to_opt_str(age),
+                    sex=_scalar_geo_to_opt_str(sex),
+                    party=_scalar_geo_to_opt_str(party),
                     prior=resolved_prior,
                     smoothing=resolved_smoothing,
                     include_geo_level=bool(include_geo_level),
+                    party_priors=resolved_party_priors,
                 )
             else:
                 row = _rust.predict_both_scalar(full_name=full_name)
             return _apply_both(row)
         raise TypeError(f"Unsupported type for full_name: {type(full_name).__name__}")
 
-    all_inputs = (first, last, zip, county, state)
+    all_inputs = (
+        first,
+        last,
+        zip,
+        county,
+        state,
+        tract,
+        block_group,
+        block,
+        age,
+        sex,
+        party,
+    )
 
     if all(x is None for x in all_inputs):
         if not use_geo:
@@ -828,12 +1166,10 @@ def predict(
             _rust.predict_both_scalar(
                 first=None,
                 last=None,
-                zip=None,
-                county=None,
-                state=None,
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=bool(include_geo_level),
+                party_priors=resolved_party_priors,
             )
         )
 
@@ -855,9 +1191,17 @@ def predict(
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             prior=resolved_prior,
             smoothing=resolved_smoothing,
             include_geo_level=include_geo_level,
+            party_priors=resolved_party_priors,
+            auto_fetch=auto_fetch,
         )
 
     if any(isinstance(x, pl.Series) for x in all_inputs):
@@ -878,6 +1222,14 @@ def predict(
                 ),
                 other=last,
             )
+        if auto_fetch and (block is not None or block_group is not None):
+            ensure_geo_cache_for_inputs(
+                state=state,
+                county=county,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+            )
         return _eval_series_columns(
             [
                 ("first", first),
@@ -885,6 +1237,12 @@ def predict(
                 ("zip", zip),
                 ("county", county),
                 ("state", state),
+                ("tract", tract),
+                ("block_group", block_group),
+                ("block", block),
+                ("age", age),
+                ("sex", sex),
+                ("party", party),
             ],
             lambda cols: predict_both_expr(
                 first=None if first is None else cols["first"],
@@ -894,9 +1252,16 @@ def predict(
                 zip=cols["zip"] if use_geo else None,
                 county=cols["county"] if use_geo else None,
                 state=cols["state"] if use_geo else None,
+                tract=cols["tract"] if use_geo else None,
+                block_group=cols["block_group"] if use_geo else None,
+                block=cols["block"] if use_geo else None,
+                age=cols["age"] if use_geo else None,
+                sex=cols["sex"] if use_geo else None,
+                party=cols["party"] if use_geo else None,
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=include_geo_level,
+                party_priors=resolved_party_priors,
             ),
         )
 
@@ -909,12 +1274,28 @@ def predict(
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             prior=resolved_prior,
             smoothing=resolved_smoothing,
             include_geo_level=include_geo_level,
+            party_priors=resolved_party_priors,
+            auto_fetch=auto_fetch,
         )
 
     if any(_is_sequence_like(x) for x in all_inputs):
+        if auto_fetch and (block is not None or block_group is not None):
+            ensure_geo_cache_for_inputs(
+                state=state,
+                county=county,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+            )
         target_len = _sequence_target_len(*all_inputs)
         f_arg = _name_seq_or_scalar_to_batch(first, target_len)
         l_arg = _name_seq_or_scalar_to_batch(last, target_len)
@@ -925,9 +1306,16 @@ def predict(
                 zip=_geo_seq_or_scalar_to_batch(zip, target_len),
                 county=_geo_seq_or_scalar_to_batch(county, target_len),
                 state=_geo_seq_or_scalar_to_batch(state, target_len),
+                tract=_geo_seq_or_scalar_to_batch(tract, target_len),
+                block_group=_geo_seq_or_scalar_to_batch(block_group, target_len),
+                block=_geo_seq_or_scalar_to_batch(block, target_len),
+                age=_geo_seq_or_scalar_to_batch(age, target_len),
+                sex=_geo_seq_or_scalar_to_batch(sex, target_len),
+                party=_geo_seq_or_scalar_to_batch(party, target_len),
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=bool(include_geo_level),
+                party_priors=resolved_party_priors,
             )
         else:
             cols = _rust.predict_both_batch_py(first=f_arg, last=l_arg)
@@ -935,15 +1323,30 @@ def predict(
 
     if (first is None or isinstance(first, str)) and (last is None or isinstance(last, str)):
         if use_geo:
+            if auto_fetch and (block is not None or block_group is not None):
+                ensure_geo_cache_for_inputs(
+                    state=state,
+                    county=county,
+                    tract=tract,
+                    block_group=block_group,
+                    block=block,
+                )
             row = _rust.predict_both_scalar(
                 first=first,
                 last=last,
                 zip=_scalar_geo_to_opt_str(zip),
                 county=_scalar_geo_to_opt_str(county),
                 state=_scalar_geo_to_opt_str(state),
+                tract=_scalar_geo_to_opt_str(tract),
+                block_group=_scalar_geo_to_opt_str(block_group),
+                block=_scalar_geo_to_opt_str(block),
+                age=_scalar_geo_to_opt_str(age),
+                sex=_scalar_geo_to_opt_str(sex),
+                party=_scalar_geo_to_opt_str(party),
                 prior=resolved_prior,
                 smoothing=resolved_smoothing,
                 include_geo_level=bool(include_geo_level),
+                party_priors=resolved_party_priors,
             )
         else:
             row = _rust.predict_both_scalar(first=first, last=last)
@@ -962,6 +1365,8 @@ __all__ = [
     "estimate_disparity",
     "estimate_group_shares",
     "expr",
+    "fetch_geo",
+    "geo_cache_info",
     "geo_info",
     "lookup_geo",
     "normalize_name",
@@ -970,6 +1375,7 @@ __all__ = [
     "predict_gender",
     "predict_race",
     "proxy_diagnostics",
+    "register_geo_table",
     "register_pandas_accessors",
     "split_full_name",
 ]

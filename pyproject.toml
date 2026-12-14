@@ -83,6 +83,8 @@ include = [
     { path = "assets/tokenizer.json", format = "sdist" },
     { path = "assets/model_metadata.json", format = "sdist" },
     { path = "assets/geo_census2020.bin", format = "sdist" },
+    { path = "assets/geo_tracts2020.bin.zlib", format = "sdist" },
+    { path = "assets/geo_p12_2020.bin.zlib", format = "sdist" },
     { path = "assets/geo_metadata.json", format = "sdist" },
 ]
 exclude = [

@@ -1,4 +1,4 @@
-//! `name2demo` — Rust core & Polars/Python bindings for blazing-fast demographic
+//! `name2demo`: Rust core and Polars/Python bindings for demographic
 //! (gender & US race/ethnicity) inference from personal names.
 
 pub mod bifsg;
@@ -10,6 +10,8 @@ pub mod normalize;
 pub mod tokenizer;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -19,12 +21,15 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 use pyo3_polars::PolarsAllocator;
 
 use crate::bifsg::{
-    BifsgConfig, BifsgPrediction, GeoColumn, lookup_geo_batch, predict_both_geo_one,
-    predict_both_pair_bifsg_batch, predict_race_geo_one, predict_race_geoonly_batch,
-    predict_race_pair_bifsg_batch, predict_race_single_bifsg_batch, resolve_broadcast_len,
+    BifsgConfig, BifsgPrediction, CovariateInputs, GeoColumn, GeoInputs, lookup_geo_batch,
+    predict_both_geo_one, predict_both_pair_bifsg_batch, predict_race_geo_one,
+    predict_race_geoonly_batch, predict_race_pair_bifsg_batch, predict_race_single_bifsg_batch,
+    resolve_broadcast_len,
 };
 use crate::dedup::{DedupPair, DedupSingle, INVALID_KEY};
-use crate::geo::{GeoMatch, global_geo};
+use crate::geo::{
+    GeoMatch, clear_geo_cache, global_geo, global_tracts, set_geo_cache_dir,
+};
 use crate::model::{
     GenderPrediction, RacePrediction, backend_name, predict_both_pair_batch, predict_gender_one,
     predict_gender_pair_batch, predict_gender_single_batch, predict_race_pair_batch,
@@ -166,6 +171,13 @@ impl PyGeoCol {
             let s = extract_opt_geo_str(obj)?.map(|c| c.into_owned());
             return Ok(Self::Scalar(s));
         }
+        if let Ok(ndim_attr) = obj.getattr("ndim") {
+            if let Ok(0) = ndim_attr.extract::<usize>() {
+                let scalar_item = obj.call_method0("item")?;
+                let s = extract_opt_geo_str(&scalar_item)?.map(|c| c.into_owned());
+                return Ok(Self::Scalar(s));
+            }
+        }
         let mut items = Vec::with_capacity(obj.len().unwrap_or(0));
         for item in obj.try_iter()? {
             items.push(extract_opt_geo_str(&item?)?.map(|c| c.into_owned()));
@@ -200,26 +212,105 @@ impl GeoColumn for PyGeoCol {
     }
 }
 
-fn resolve_py_geo_len(
-    base_len: Option<usize>,
-    zip: &PyGeoCol,
-    county: &PyGeoCol,
-    state: &PyGeoCol,
-) -> PyResult<usize> {
-    let mut lens = Vec::with_capacity(4);
-    if let Some(n) = base_len {
-        lens.push(n);
+struct PyGeoCovCols {
+    zip: PyGeoCol,
+    county: PyGeoCol,
+    state: PyGeoCol,
+    tract: PyGeoCol,
+    block_group: PyGeoCol,
+    block: PyGeoCol,
+    age: PyGeoCol,
+    sex: PyGeoCol,
+    party: PyGeoCol,
+}
+
+impl PyGeoCovCols {
+    #[allow(clippy::too_many_arguments)]
+    fn from_py_args(
+        zip: Option<&Bound<'_, PyAny>>,
+        county: Option<&Bound<'_, PyAny>>,
+        state: Option<&Bound<'_, PyAny>>,
+        tract: Option<&Bound<'_, PyAny>>,
+        block_group: Option<&Bound<'_, PyAny>>,
+        block: Option<&Bound<'_, PyAny>>,
+        age: Option<&Bound<'_, PyAny>>,
+        sex: Option<&Bound<'_, PyAny>>,
+        party: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            zip: PyGeoCol::from_py_arg(zip)?,
+            county: PyGeoCol::from_py_arg(county)?,
+            state: PyGeoCol::from_py_arg(state)?,
+            tract: PyGeoCol::from_py_arg(tract)?,
+            block_group: PyGeoCol::from_py_arg(block_group)?,
+            block: PyGeoCol::from_py_arg(block)?,
+            age: PyGeoCol::from_py_arg(age)?,
+            sex: PyGeoCol::from_py_arg(sex)?,
+            party: PyGeoCol::from_py_arg(party)?,
+        })
     }
-    if let Some(l) = zip.geo_len() {
-        lens.push(l);
+
+    #[inline]
+    fn all_geo_empty(&self) -> bool {
+        self.zip.is_empty()
+            && self.county.is_empty()
+            && self.state.is_empty()
+            && self.tract.is_empty()
+            && self.block_group.is_empty()
+            && self.block.is_empty()
     }
-    if let Some(l) = county.geo_len() {
-        lens.push(l);
+
+    #[inline]
+    fn all_geo_cov_empty(&self) -> bool {
+        self.all_geo_empty()
+            && self.age.is_empty()
+            && self.sex.is_empty()
+            && self.party.is_empty()
     }
-    if let Some(l) = state.geo_len() {
-        lens.push(l);
+
+    #[inline]
+    fn as_geo_inputs(&self) -> GeoInputs<'_> {
+        GeoInputs {
+            zip: &self.zip,
+            county: &self.county,
+            state: &self.state,
+            tract: &self.tract,
+            block_group: &self.block_group,
+            block: &self.block,
+        }
     }
-    resolve_broadcast_len(&lens).map_err(PyValueError::new_err)
+
+    #[inline]
+    fn as_cov_inputs(&self) -> CovariateInputs<'_> {
+        CovariateInputs {
+            age: &self.age,
+            sex: &self.sex,
+            party: &self.party,
+        }
+    }
+
+    fn resolve_len(&self, base_len: Option<usize>) -> PyResult<usize> {
+        let mut lens = Vec::with_capacity(10);
+        if let Some(n) = base_len {
+            lens.push(n);
+        }
+        for col in [
+            &self.zip,
+            &self.county,
+            &self.state,
+            &self.tract,
+            &self.block_group,
+            &self.block,
+            &self.age,
+            &self.sex,
+            &self.party,
+        ] {
+            if let Some(l) = col.geo_len() {
+                lens.push(l);
+            }
+        }
+        resolve_broadcast_len(&lens).map_err(PyValueError::new_err)
+    }
 }
 
 fn dedup_single_py(items: &Bound<'_, PyAny>) -> PyResult<DedupSingle> {
@@ -734,49 +825,90 @@ fn predict_gender_scalar<'py>(
 }
 
 #[pyfunction]
-fn geo_info_py() -> (usize, usize, usize) {
+fn geo_info_py() -> (usize, usize, usize, usize) {
     let g = global_geo();
-    (g.state_count(), g.county_count(), g.zcta_count())
+    let t = global_tracts();
+    (
+        g.state_count(),
+        g.county_count(),
+        g.zcta_count(),
+        t.tract_count(),
+    )
 }
 
 #[pyfunction]
-#[pyo3(signature = (zip=None, county=None, state=None))]
+#[pyo3(signature = (path=None))]
+fn set_geo_cache_dir_py(path: Option<PathBuf>) {
+    set_geo_cache_dir(path);
+}
+
+#[pyfunction]
+fn clear_geo_cache_py() {
+    clear_geo_cache();
+}
+
+#[pyfunction]
+#[pyo3(signature = (zip=None, county=None, state=None, tract=None, block_group=None, block=None))]
 fn lookup_geo_scalar<'py>(
     py: Python<'py>,
     zip: Option<&Bound<'py, PyAny>>,
     county: Option<&Bound<'py, PyAny>>,
     state: Option<&Bound<'py, PyAny>>,
+    tract: Option<&Bound<'py, PyAny>>,
+    block_group: Option<&Bound<'py, PyAny>>,
+    block: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let z = zip.map(extract_opt_geo_str).transpose()?.flatten();
     let c = county.map(extract_opt_geo_str).transpose()?.flatten();
     let s = state.map(extract_opt_geo_str).transpose()?.flatten();
-    let gm = global_geo().lookup(z.as_deref(), c.as_deref(), s.as_deref());
+    let t = tract.map(extract_opt_geo_str).transpose()?.flatten();
+    let bg = block_group.map(extract_opt_geo_str).transpose()?.flatten();
+    let blk = block.map(extract_opt_geo_str).transpose()?.flatten();
+    let gm = global_geo().lookup(
+        z.as_deref(),
+        c.as_deref(),
+        s.as_deref(),
+        t.as_deref(),
+        bg.as_deref(),
+        blk.as_deref(),
+    );
     geo_match_to_pydict(py, gm)
 }
 
 #[pyfunction]
-#[pyo3(signature = (zip=None, county=None, state=None))]
+#[pyo3(signature = (zip=None, county=None, state=None, tract=None, block_group=None, block=None))]
 fn lookup_geo_batch_py<'py>(
     py: Python<'py>,
     zip: Option<&Bound<'py, PyAny>>,
     county: Option<&Bound<'py, PyAny>>,
     state: Option<&Bound<'py, PyAny>>,
+    tract: Option<&Bound<'py, PyAny>>,
+    block_group: Option<&Bound<'py, PyAny>>,
+    block: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let z_col = PyGeoCol::from_py_arg(zip)?;
-    let c_col = PyGeoCol::from_py_arg(county)?;
-    let s_col = PyGeoCol::from_py_arg(state)?;
-    if z_col.is_empty() && c_col.is_empty() && s_col.is_empty() {
+    let cols = PyGeoCovCols::from_py_args(
+        zip,
+        county,
+        state,
+        tract,
+        block_group,
+        block,
+        None,
+        None,
+        None,
+    )?;
+    if cols.all_geo_empty() {
         return Err(PyValueError::new_err(
-            "provide at least one of `zip`, `county`, or `state`",
+            "provide at least one of `zip`, `county`, `state`, `tract`, `block_group`, or `block`",
         ));
     }
-    let n = resolve_py_geo_len(None, &z_col, &c_col, &s_col)?;
-    let matches = py.detach(|| lookup_geo_batch(n, &z_col, &c_col, &s_col));
+    let n = cols.resolve_len(None)?;
+    let matches = py.detach(|| lookup_geo_batch(n, cols.as_geo_inputs()));
     geo_batch_to_pydict(py, &matches)
 }
 
 #[pyfunction]
-#[pyo3(signature = (first=None, last=None, full_name=None, zip=None, county=None, state=None, prior=None, smoothing=None, include_geo_level=false))]
+#[pyo3(signature = (first=None, last=None, full_name=None, zip=None, county=None, state=None, tract=None, block_group=None, block=None, age=None, sex=None, party=None, prior=None, smoothing=None, include_geo_level=false, party_priors=None))]
 #[allow(clippy::too_many_arguments)]
 fn predict_race_scalar<'py>(
     py: Python<'py>,
@@ -786,14 +918,27 @@ fn predict_race_scalar<'py>(
     zip: Option<&Bound<'py, PyAny>>,
     county: Option<&Bound<'py, PyAny>>,
     state: Option<&Bound<'py, PyAny>>,
+    tract: Option<&Bound<'py, PyAny>>,
+    block_group: Option<&Bound<'py, PyAny>>,
+    block: Option<&Bound<'py, PyAny>>,
+    age: Option<&Bound<'py, PyAny>>,
+    sex: Option<&Bound<'py, PyAny>>,
+    party: Option<&Bound<'py, PyAny>>,
     prior: Option<[f64; 5]>,
     smoothing: Option<f64>,
     include_geo_level: bool,
+    party_priors: Option<BTreeMap<String, [f64; 5]>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let cfg = BifsgConfig::new(prior, smoothing).map_err(PyValueError::new_err)?;
+    let cfg = BifsgConfig::new(prior, smoothing, party_priors).map_err(PyValueError::new_err)?;
     let z = zip.map(extract_opt_geo_str).transpose()?.flatten();
     let c = county.map(extract_opt_geo_str).transpose()?.flatten();
     let s = state.map(extract_opt_geo_str).transpose()?.flatten();
+    let t = tract.map(extract_opt_geo_str).transpose()?.flatten();
+    let bg = block_group.map(extract_opt_geo_str).transpose()?.flatten();
+    let blk = block.map(extract_opt_geo_str).transpose()?.flatten();
+    let a = age.map(extract_opt_geo_str).transpose()?.flatten();
+    let sx = sex.map(extract_opt_geo_str).transpose()?.flatten();
+    let pt = party.map(extract_opt_geo_str).transpose()?.flatten();
 
     let (nf, nl) = if let Some(full) = full_name {
         split_full_name(full)
@@ -808,13 +953,19 @@ fn predict_race_scalar<'py>(
         z.as_deref(),
         c.as_deref(),
         s.as_deref(),
+        t.as_deref(),
+        bg.as_deref(),
+        blk.as_deref(),
+        a.as_deref(),
+        sx.as_deref(),
+        pt.as_deref(),
         &cfg,
     );
     race_pred_to_pydict(py, pred, include_geo_level)
 }
 
 #[pyfunction]
-#[pyo3(signature = (first=None, last=None, full_name=None, zip=None, county=None, state=None, prior=None, smoothing=None, include_geo_level=false))]
+#[pyo3(signature = (first=None, last=None, full_name=None, zip=None, county=None, state=None, tract=None, block_group=None, block=None, age=None, sex=None, party=None, prior=None, smoothing=None, include_geo_level=false, party_priors=None))]
 #[allow(clippy::too_many_arguments)]
 fn predict_both_scalar<'py>(
     py: Python<'py>,
@@ -824,14 +975,27 @@ fn predict_both_scalar<'py>(
     zip: Option<&Bound<'py, PyAny>>,
     county: Option<&Bound<'py, PyAny>>,
     state: Option<&Bound<'py, PyAny>>,
+    tract: Option<&Bound<'py, PyAny>>,
+    block_group: Option<&Bound<'py, PyAny>>,
+    block: Option<&Bound<'py, PyAny>>,
+    age: Option<&Bound<'py, PyAny>>,
+    sex: Option<&Bound<'py, PyAny>>,
+    party: Option<&Bound<'py, PyAny>>,
     prior: Option<[f64; 5]>,
     smoothing: Option<f64>,
     include_geo_level: bool,
+    party_priors: Option<BTreeMap<String, [f64; 5]>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let cfg = BifsgConfig::new(prior, smoothing).map_err(PyValueError::new_err)?;
+    let cfg = BifsgConfig::new(prior, smoothing, party_priors).map_err(PyValueError::new_err)?;
     let z = zip.map(extract_opt_geo_str).transpose()?.flatten();
     let c = county.map(extract_opt_geo_str).transpose()?.flatten();
     let s = state.map(extract_opt_geo_str).transpose()?.flatten();
+    let t = tract.map(extract_opt_geo_str).transpose()?.flatten();
+    let bg = block_group.map(extract_opt_geo_str).transpose()?.flatten();
+    let blk = block.map(extract_opt_geo_str).transpose()?.flatten();
+    let a = age.map(extract_opt_geo_str).transpose()?.flatten();
+    let sx = sex.map(extract_opt_geo_str).transpose()?.flatten();
+    let pt = party.map(extract_opt_geo_str).transpose()?.flatten();
 
     let (nf, nl) = if let Some(full) = full_name {
         split_full_name(full)
@@ -846,6 +1010,12 @@ fn predict_both_scalar<'py>(
         z.as_deref(),
         c.as_deref(),
         s.as_deref(),
+        t.as_deref(),
+        bg.as_deref(),
+        blk.as_deref(),
+        a.as_deref(),
+        sx.as_deref(),
+        pt.as_deref(),
         &cfg,
     );
 
@@ -926,7 +1096,7 @@ fn predict_gender_batch_py<'py>(
 /// Fast Rust batch US race/ethnicity inference (with optional BIFSG/BISG/geo-only Bayesian fusion)
 /// for Python sequences / Pandas Series / NumPy arrays.
 #[pyfunction]
-#[pyo3(signature = (first=None, last=None, full_name=None, zip=None, county=None, state=None, prior=None, smoothing=None, include_geo_level=false))]
+#[pyo3(signature = (first=None, last=None, full_name=None, zip=None, county=None, state=None, tract=None, block_group=None, block=None, age=None, sex=None, party=None, prior=None, smoothing=None, include_geo_level=false, party_priors=None))]
 #[allow(clippy::too_many_arguments)]
 fn predict_race_batch_py<'py>(
     py: Python<'py>,
@@ -936,17 +1106,22 @@ fn predict_race_batch_py<'py>(
     zip: Option<&Bound<'py, PyAny>>,
     county: Option<&Bound<'py, PyAny>>,
     state: Option<&Bound<'py, PyAny>>,
+    tract: Option<&Bound<'py, PyAny>>,
+    block_group: Option<&Bound<'py, PyAny>>,
+    block: Option<&Bound<'py, PyAny>>,
+    age: Option<&Bound<'py, PyAny>>,
+    sex: Option<&Bound<'py, PyAny>>,
+    party: Option<&Bound<'py, PyAny>>,
     prior: Option<[f64; 5]>,
     smoothing: Option<f64>,
     include_geo_level: bool,
+    party_priors: Option<BTreeMap<String, [f64; 5]>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let cfg = BifsgConfig::new(prior, smoothing).map_err(PyValueError::new_err)?;
-    let z_col = PyGeoCol::from_py_arg(zip)?;
-    let c_col = PyGeoCol::from_py_arg(county)?;
-    let s_col = PyGeoCol::from_py_arg(state)?;
+    let cfg = BifsgConfig::new(prior, smoothing, party_priors).map_err(PyValueError::new_err)?;
+    let cols =
+        PyGeoCovCols::from_py_args(zip, county, state, tract, block_group, block, age, sex, party)?;
 
-    let fast_no_geo =
-        z_col.is_empty() && c_col.is_empty() && s_col.is_empty() && cfg.prior.is_none() && !include_geo_level;
+    let fast_no_geo = cols.all_geo_cov_empty() && cfg.prior.is_none() && !include_geo_level;
 
     if fast_no_geo {
         if let Some(full) = full_name {
@@ -963,29 +1138,55 @@ fn predict_race_batch_py<'py>(
             return race_batch_to_pydict(py, &dedup.row_indices, &preds);
         } else {
             return Err(PyValueError::new_err(
-                "provide `last`, `(first, last)`, `full_name`, or geographic column(s)",
+                "provide `last`, `(first, last)`, `full_name`, or geographic/covariate column(s)",
             ));
         }
     }
 
     let preds = if let Some(full) = full_name {
         let dedup = dedup_full_name_py(full)?;
-        let n = resolve_py_geo_len(Some(dedup.row_indices.len()), &z_col, &c_col, &s_col)?;
-        py.detach(|| predict_race_pair_bifsg_batch(&dedup, n, &z_col, &c_col, &s_col, &cfg))
+        let n = cols.resolve_len(Some(dedup.row_indices.len()))?;
+        py.detach(|| {
+            predict_race_pair_bifsg_batch(
+                &dedup,
+                n,
+                cols.as_geo_inputs(),
+                cols.as_cov_inputs(),
+                &cfg,
+            )
+        })
     } else if let (Some(f), Some(l)) = (first, last) {
         let dedup = dedup_pair_py(f, l)?;
-        let n = resolve_py_geo_len(Some(dedup.row_indices.len()), &z_col, &c_col, &s_col)?;
-        py.detach(|| predict_race_pair_bifsg_batch(&dedup, n, &z_col, &c_col, &s_col, &cfg))
+        let n = cols.resolve_len(Some(dedup.row_indices.len()))?;
+        py.detach(|| {
+            predict_race_pair_bifsg_batch(
+                &dedup,
+                n,
+                cols.as_geo_inputs(),
+                cols.as_cov_inputs(),
+                &cfg,
+            )
+        })
     } else if let Some(single) = last.or(first) {
         let dedup = dedup_single_py(single)?;
-        let n = resolve_py_geo_len(Some(dedup.row_indices.len()), &z_col, &c_col, &s_col)?;
-        py.detach(|| predict_race_single_bifsg_batch(&dedup, n, &z_col, &c_col, &s_col, &cfg))
-    } else if !z_col.is_empty() || !c_col.is_empty() || !s_col.is_empty() {
-        let n = resolve_py_geo_len(None, &z_col, &c_col, &s_col)?;
-        py.detach(|| predict_race_geoonly_batch(n, &z_col, &c_col, &s_col, &cfg))
+        let n = cols.resolve_len(Some(dedup.row_indices.len()))?;
+        py.detach(|| {
+            predict_race_single_bifsg_batch(
+                &dedup,
+                n,
+                cols.as_geo_inputs(),
+                cols.as_cov_inputs(),
+                &cfg,
+            )
+        })
+    } else if !cols.all_geo_cov_empty() {
+        let n = cols.resolve_len(None)?;
+        py.detach(|| {
+            predict_race_geoonly_batch(n, cols.as_geo_inputs(), cols.as_cov_inputs(), &cfg)
+        })
     } else {
         return Err(PyValueError::new_err(
-            "provide `last`, `(first, last)`, `full_name`, or geographic column(s)",
+            "provide `last`, `(first, last)`, `full_name`, or geographic/covariate column(s)",
         ));
     };
 
@@ -997,7 +1198,7 @@ fn predict_race_batch_py<'py>(
 /// Fast Rust combined gender + US race/ethnicity batch inference (with optional BIFSG fusion)
 /// in a single deduplicated pass.
 #[pyfunction]
-#[pyo3(signature = (first=None, last=None, full_name=None, zip=None, county=None, state=None, prior=None, smoothing=None, include_geo_level=false))]
+#[pyo3(signature = (first=None, last=None, full_name=None, zip=None, county=None, state=None, tract=None, block_group=None, block=None, age=None, sex=None, party=None, prior=None, smoothing=None, include_geo_level=false, party_priors=None))]
 #[allow(clippy::too_many_arguments)]
 fn predict_both_batch_py<'py>(
     py: Python<'py>,
@@ -1007,24 +1208,32 @@ fn predict_both_batch_py<'py>(
     zip: Option<&Bound<'py, PyAny>>,
     county: Option<&Bound<'py, PyAny>>,
     state: Option<&Bound<'py, PyAny>>,
+    tract: Option<&Bound<'py, PyAny>>,
+    block_group: Option<&Bound<'py, PyAny>>,
+    block: Option<&Bound<'py, PyAny>>,
+    age: Option<&Bound<'py, PyAny>>,
+    sex: Option<&Bound<'py, PyAny>>,
+    party: Option<&Bound<'py, PyAny>>,
     prior: Option<[f64; 5]>,
     smoothing: Option<f64>,
     include_geo_level: bool,
+    party_priors: Option<BTreeMap<String, [f64; 5]>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let cfg = BifsgConfig::new(prior, smoothing).map_err(PyValueError::new_err)?;
-    let z_col = PyGeoCol::from_py_arg(zip)?;
-    let c_col = PyGeoCol::from_py_arg(county)?;
-    let s_col = PyGeoCol::from_py_arg(state)?;
+    let cfg = BifsgConfig::new(prior, smoothing, party_priors).map_err(PyValueError::new_err)?;
+    let cols =
+        PyGeoCovCols::from_py_args(zip, county, state, tract, block_group, block, age, sex, party)?;
 
     let has_name = full_name.is_some() || first.is_some() || last.is_some();
     if !has_name {
-        if z_col.is_empty() && c_col.is_empty() && s_col.is_empty() {
+        if cols.all_geo_cov_empty() {
             return Err(PyValueError::new_err(
-                "provide `first`, `last`, `(first, last)`, `full_name`, or geographic column(s)",
+                "provide `first`, `last`, `(first, last)`, `full_name`, or geographic/covariate column(s)",
             ));
         }
-        let n = resolve_py_geo_len(None, &z_col, &c_col, &s_col)?;
-        let race_preds = py.detach(|| predict_race_geoonly_batch(n, &z_col, &c_col, &s_col, &cfg));
+        let n = cols.resolve_len(None)?;
+        let race_preds = py.detach(|| {
+            predict_race_geoonly_batch(n, cols.as_geo_inputs(), cols.as_cov_inputs(), &cfg)
+        });
         let d = PyDict::new(py);
         let null_idx = vec![INVALID_KEY; n];
         append_gender_to_pydict(py, &d, n, &null_idx, &[], "gender_confidence")?;
@@ -1057,8 +1266,7 @@ fn predict_both_batch_py<'py>(
         DedupPair::from_opt_pair_iter(raw.iter().map(|o| (None, o.as_deref())), raw.len())
     };
 
-    let fast_no_geo =
-        z_col.is_empty() && c_col.is_empty() && s_col.is_empty() && cfg.prior.is_none() && !include_geo_level;
+    let fast_no_geo = cols.all_geo_cov_empty() && cfg.prior.is_none() && !include_geo_level;
 
     let d = PyDict::new(py);
     if fast_no_geo {
@@ -1091,9 +1299,15 @@ fn predict_both_batch_py<'py>(
             scatter_opt_f32_pylist(py, idx, |i| race_preds[i].confidence())?,
         )?;
     } else {
-        let n = resolve_py_geo_len(Some(dedup.row_indices.len()), &z_col, &c_col, &s_col)?;
+        let n = cols.resolve_len(Some(dedup.row_indices.len()))?;
         let (gender_preds, race_preds) = py.detach(|| {
-            predict_both_pair_bifsg_batch(&dedup, n, &z_col, &c_col, &s_col, &cfg)
+            predict_both_pair_bifsg_batch(
+                &dedup,
+                n,
+                cols.as_geo_inputs(),
+                cols.as_cov_inputs(),
+                &cfg,
+            )
         });
         append_gender_to_pydict(
             py,
@@ -1125,6 +1339,8 @@ fn _name2demo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(predict_race_batch_py, m)?)?;
     m.add_function(wrap_pyfunction!(predict_both_batch_py, m)?)?;
     m.add_function(wrap_pyfunction!(geo_info_py, m)?)?;
+    m.add_function(wrap_pyfunction!(set_geo_cache_dir_py, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_geo_cache_py, m)?)?;
     m.add_function(wrap_pyfunction!(lookup_geo_scalar, m)?)?;
     m.add_function(wrap_pyfunction!(lookup_geo_batch_py, m)?)?;
     m.add_function(wrap_pyfunction!(engine_info, m)?)?;

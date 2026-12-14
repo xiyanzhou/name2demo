@@ -50,6 +50,17 @@ GEO_FIELDS = (
 )
 
 RACE_KEYS = ("white", "black", "hispanic", "api", "other")
+_GEO_OR_COV_KEYS = {
+    "zip",
+    "county",
+    "state",
+    "tract",
+    "block_group",
+    "block",
+    "age",
+    "sex",
+    "party",
+}
 PRIOR_US_18PLUS = [
     157_118_573.0 / 258_343_281.0,
     30_266_080.0 / 258_343_281.0,
@@ -123,6 +134,105 @@ def validate_smoothing(smoothing: Any) -> float | None:
     if not math.isfinite(val) or val < 0.0:
         raise ValueError(f"smoothing must be finite and >= 0, got {smoothing!r}.")
     return val
+
+
+def _extract_five_race_floats(raw_vec: Any, context: str) -> list[float]:
+    if isinstance(raw_vec, Mapping):
+        norm = {str(k).strip().lower(): v for k, v in raw_vec.items()}
+        if set(norm.keys()) != set(RACE_KEYS):
+            raise ValueError(
+                f"{context} dict must contain exact keys {RACE_KEYS}, got {tuple(raw_vec.keys())}."
+            )
+        raw_vals = [norm[k] for k in RACE_KEYS]
+    elif isinstance(raw_vec, (str, bytes, bytearray)):
+        raise TypeError(f"Unsupported {context} type: {type(raw_vec).__name__}")
+    elif isinstance(raw_vec, Sequence) or hasattr(raw_vec, "__array__") or isinstance(raw_vec, Iterable):
+        raw_vals = list(raw_vec)
+        if len(raw_vals) != 5:
+            raise ValueError(
+                f"{context} sequence must have 5 elements {RACE_KEYS}, got {len(raw_vals)}."
+            )
+    else:
+        raise TypeError(f"Unsupported {context} type: {type(raw_vec).__name__}")
+
+    vals: list[float] = []
+    for item in raw_vals:
+        if isinstance(item, bool):
+            raise TypeError(f"{context} weights must be numeric, not bool.")
+        try:
+            fval = float(item)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"{context} weights must be numeric, got {item!r}.") from exc
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise ValueError(
+                f"{context} weights must be finite and > 0, got {item!r}."
+            )
+        vals.append(fval)
+    return vals
+
+
+def resolve_party_priors(party_priors: Any) -> dict[str, list[float]] | None:
+    """Validate and normalize custom `P(party | race)` likelihood overrides.
+
+    Keys are normalized to stripped lowercase party codes (e.g. `"DEM"` -> `"dem"`).
+    Each value must be a 5-element sequence or race-keyed dict `[white, black, hispanic, api, other]`
+    of finite positive numbers `> 0`.
+    """
+    if party_priors is None:
+        return None
+    if not isinstance(party_priors, Mapping):
+        raise TypeError(
+            f"Unsupported party_priors type: {type(party_priors).__name__}; expected dict."
+        )
+    if len(party_priors) == 0:
+        raise ValueError("party_priors must not be empty.")
+
+    resolved: dict[str, list[float]] = {}
+    for raw_key, raw_vec in party_priors.items():
+        if raw_key is None or isinstance(raw_key, bool):
+            raise ValueError(f"Invalid party_priors key: {raw_key!r}")
+        key = str(raw_key).strip().lower()
+        if not key:
+            raise ValueError("party_priors keys must be non-empty strings.")
+        if key in resolved:
+            raise ValueError(f"Duplicate party_priors key after normalization: {key!r}")
+        resolved[key] = _extract_five_race_floats(raw_vec, f"party_priors[{raw_key!r}]")
+    return resolved
+
+
+def _uses_bifsg(
+    *,
+    zip: Any = None,
+    county: Any = None,
+    state: Any = None,
+    tract: Any = None,
+    block_group: Any = None,
+    block: Any = None,
+    age: Any = None,
+    sex: Any = None,
+    party: Any = None,
+    resolved_prior: Any = None,
+    resolved_smoothing: Any = None,
+    resolved_party_priors: Any = None,
+    include_geo_level: bool = False,
+) -> bool:
+    return any(
+        x is not None
+        for x in (
+            zip,
+            county,
+            state,
+            tract,
+            block_group,
+            block,
+            age,
+            sex,
+            party,
+            resolved_prior,
+            resolved_smoothing,
+            resolved_party_priors,
+        )
+    ) or bool(include_geo_level)
 
 
 def is_sequence_like(obj: Any) -> bool:
@@ -218,16 +328,79 @@ def split_full_name_expr(full_name: IntoExpr) -> pl.Expr:
     )
 
 
+def _maybe_wrap_auto_fetch_exprs(
+    *,
+    county_expr: pl.Expr,
+    state_expr: pl.Expr,
+    tract_expr: pl.Expr,
+    block_group_expr: pl.Expr,
+    block_expr: pl.Expr,
+    has_block: bool,
+    has_block_group: bool,
+    auto_fetch: bool,
+) -> tuple[pl.Expr, pl.Expr]:
+    if not auto_fetch or (not has_block and not has_block_group):
+        return block_group_expr, block_expr
+
+    target_field = "block" if has_block else "block_group"
+
+    def _auto_fetch_hook(series: pl.Series) -> pl.Series:
+        from name2demo._fetch import ensure_geo_cache_for_inputs
+
+        ensure_geo_cache_for_inputs(
+            block=series.struct.field("block"),
+            block_group=series.struct.field("block_group"),
+            tract=series.struct.field("tract"),
+            county=series.struct.field("county"),
+            state=series.struct.field("state"),
+        )
+        return series.struct.field(target_field)
+
+    wrapped = pl.struct(
+        [
+            block_expr.alias("block"),
+            block_group_expr.alias("block_group"),
+            tract_expr.alias("tract"),
+            county_expr.alias("county"),
+            state_expr.alias("state"),
+        ]
+    ).map_batches(_auto_fetch_hook, return_dtype=pl.String)
+    if has_block:
+        return block_group_expr, wrapped
+    return wrapped, block_expr
+
+
 def lookup_geo_expr(
     zip: IntoExpr | int | float | None = None,
     county: IntoExpr | int | float | None = None,
     state: IntoExpr | int | float | None = None,
+    tract: IntoExpr | int | float | None = None,
+    block_group: IntoExpr | int | float | None = None,
+    block: IntoExpr | int | float | None = None,
+    *,
+    auto_fetch: bool = False,
 ) -> pl.Expr:
     """Polars expression looking up 2020 Census 18+ geographic demographic priors."""
+    z_expr = _to_geo_expr(zip)
+    c_expr = _to_geo_expr(county)
+    s_expr = _to_geo_expr(state)
+    t_expr = _to_geo_expr(tract)
+    bg_expr = _to_geo_expr(block_group)
+    b_expr = _to_geo_expr(block)
+    bg_expr, b_expr = _maybe_wrap_auto_fetch_exprs(
+        county_expr=c_expr,
+        state_expr=s_expr,
+        tract_expr=t_expr,
+        block_group_expr=bg_expr,
+        block_expr=b_expr,
+        has_block=block is not None,
+        has_block_group=block_group is not None,
+        auto_fetch=auto_fetch,
+    )
     return register_plugin_function(
         plugin_path=PLUGIN_PATH,
         function_name="lookup_geo_expr",
-        args=[_to_geo_expr(zip), _to_geo_expr(county), _to_geo_expr(state)],
+        args=[z_expr, c_expr, s_expr, t_expr, bg_expr, b_expr],
         is_elementwise=False,
         is_deterministic=True,
     )
@@ -282,6 +455,48 @@ def predict_gender_expr(
     )
 
 
+def _prepare_geo_cov_exprs(
+    *,
+    zip: Any,
+    county: Any,
+    state: Any,
+    tract: Any,
+    block_group: Any,
+    block: Any,
+    age: Any,
+    sex: Any,
+    party: Any,
+    auto_fetch: bool,
+) -> list[pl.Expr]:
+    z_expr = _to_geo_expr(zip)
+    c_expr = _to_geo_expr(county)
+    s_expr = _to_geo_expr(state)
+    t_expr = _to_geo_expr(tract)
+    bg_expr = _to_geo_expr(block_group)
+    b_expr = _to_geo_expr(block)
+    bg_expr, b_expr = _maybe_wrap_auto_fetch_exprs(
+        county_expr=c_expr,
+        state_expr=s_expr,
+        tract_expr=t_expr,
+        block_group_expr=bg_expr,
+        block_expr=b_expr,
+        has_block=block is not None,
+        has_block_group=block_group is not None,
+        auto_fetch=auto_fetch,
+    )
+    return [
+        z_expr,
+        c_expr,
+        s_expr,
+        t_expr,
+        bg_expr,
+        b_expr,
+        _to_geo_expr(age),
+        _to_geo_expr(sex),
+        _to_geo_expr(party),
+    ]
+
+
 def predict_race_expr(
     name_or_first: IntoExpr | None = None,
     last: IntoExpr | None = None,
@@ -292,20 +507,47 @@ def predict_race_expr(
     zip: IntoExpr | int | float | None = None,
     county: IntoExpr | int | float | None = None,
     state: IntoExpr | int | float | None = None,
+    tract: IntoExpr | int | float | None = None,
+    block_group: IntoExpr | int | float | None = None,
+    block: IntoExpr | int | float | None = None,
+    age: IntoExpr | int | float | None = None,
+    sex: IntoExpr | int | float | None = None,
+    party: IntoExpr | int | float | None = None,
     prior: Any = None,
     smoothing: float | None = None,
     include_geo_level: bool = False,
+    party_priors: Any = None,
+    auto_fetch: bool = False,
 ) -> pl.Expr:
-    """Polars expression predicting US race/ethnicity (optional BIFSG geo/prior fusion)."""
+    """Polars expression predicting US race/ethnicity (optional BIFSG geo/covariate fusion)."""
     if name_or_first is not None and first is not None:
         raise ValueError("Cannot pass both positional `name_or_first` and keyword `first`.")
 
     resolved_prior = resolve_prior(prior)
     resolved_smoothing = validate_smoothing(smoothing)
-    use_geo = (
-        any(x is not None for x in (zip, county, state, resolved_prior, resolved_smoothing))
-        or bool(include_geo_level)
+    resolved_party_priors = resolve_party_priors(party_priors)
+    use_geo = _uses_bifsg(
+        zip=zip,
+        county=county,
+        state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
+        age=age,
+        sex=sex,
+        party=party,
+        resolved_prior=resolved_prior,
+        resolved_smoothing=resolved_smoothing,
+        resolved_party_priors=resolved_party_priors,
+        include_geo_level=include_geo_level,
     )
+
+    bifsg_kwargs = {
+        "prior": resolved_prior,
+        "smoothing": resolved_smoothing,
+        "include_geo_level": bool(include_geo_level),
+        "party_priors": resolved_party_priors,
+    }
 
     if full_name:
         if last is not None:
@@ -314,20 +556,23 @@ def predict_race_expr(
         if fn_arg is None:
             raise ValueError("Provide a full_name expression when `full_name=True`.")
         if use_geo:
+            tail_exprs = _prepare_geo_cov_exprs(
+                zip=zip,
+                county=county,
+                state=state,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+                age=age,
+                sex=sex,
+                party=party,
+                auto_fetch=auto_fetch,
+            )
             e = register_plugin_function(
                 plugin_path=PLUGIN_PATH,
                 function_name="predict_race_full_name_geo",
-                args=[
-                    _to_name_str_expr(fn_arg),
-                    _to_geo_expr(zip),
-                    _to_geo_expr(county),
-                    _to_geo_expr(state),
-                ],
-                kwargs={
-                    "prior": resolved_prior,
-                    "smoothing": resolved_smoothing,
-                    "include_geo_level": bool(include_geo_level),
-                },
+                args=[_to_name_str_expr(fn_arg), *tail_exprs],
+                kwargs=bifsg_kwargs,
                 is_elementwise=False,
                 is_deterministic=True,
             )
@@ -356,8 +601,9 @@ def predict_race_expr(
 
     if resolved_first is None and resolved_last is None and not use_geo:
         raise ValueError(
-            "Provide at least one name expression (`first`, `last`, `full_name`) "
-            "or geographic expression (`zip`, `county`, `state`)."
+            "Provide at least one name expression (`first`, `last`, `full_name`), "
+            "geographic expression (`zip`, `county`, `state`, `tract`, `block_group`, `block`), "
+            "or covariate (`age`, `sex`, `party`)."
         )
 
     if use_geo:
@@ -371,21 +617,23 @@ def predict_race_expr(
             if resolved_last is None
             else _to_name_str_expr(resolved_last)
         )
+        tail_exprs = _prepare_geo_cov_exprs(
+            zip=zip,
+            county=county,
+            state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
+            auto_fetch=auto_fetch,
+        )
         e = register_plugin_function(
             plugin_path=PLUGIN_PATH,
             function_name="predict_race_geo",
-            args=[
-                f_expr,
-                l_expr,
-                _to_geo_expr(zip),
-                _to_geo_expr(county),
-                _to_geo_expr(state),
-            ],
-            kwargs={
-                "prior": resolved_prior,
-                "smoothing": resolved_smoothing,
-                "include_geo_level": bool(include_geo_level),
-            },
+            args=[f_expr, l_expr, *tail_exprs],
+            kwargs=bifsg_kwargs,
             is_elementwise=False,
             is_deterministic=True,
         )
@@ -420,9 +668,17 @@ def predict_both_expr(
     zip: IntoExpr | int | float | None = None,
     county: IntoExpr | int | float | None = None,
     state: IntoExpr | int | float | None = None,
+    tract: IntoExpr | int | float | None = None,
+    block_group: IntoExpr | int | float | None = None,
+    block: IntoExpr | int | float | None = None,
+    age: IntoExpr | int | float | None = None,
+    sex: IntoExpr | int | float | None = None,
+    party: IntoExpr | int | float | None = None,
     prior: Any = None,
     smoothing: float | None = None,
     include_geo_level: bool = False,
+    party_priors: Any = None,
+    auto_fetch: bool = False,
 ) -> pl.Expr:
     """Polars expression predicting both gender and US race/ethnicity in a single pass.
 
@@ -435,10 +691,29 @@ def predict_both_expr(
 
     resolved_prior = resolve_prior(prior)
     resolved_smoothing = validate_smoothing(smoothing)
-    use_geo = (
-        any(x is not None for x in (zip, county, state, resolved_prior, resolved_smoothing))
-        or bool(include_geo_level)
+    resolved_party_priors = resolve_party_priors(party_priors)
+    use_geo = _uses_bifsg(
+        zip=zip,
+        county=county,
+        state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
+        age=age,
+        sex=sex,
+        party=party,
+        resolved_prior=resolved_prior,
+        resolved_smoothing=resolved_smoothing,
+        resolved_party_priors=resolved_party_priors,
+        include_geo_level=include_geo_level,
     )
+
+    bifsg_kwargs = {
+        "prior": resolved_prior,
+        "smoothing": resolved_smoothing,
+        "include_geo_level": bool(include_geo_level),
+        "party_priors": resolved_party_priors,
+    }
 
     if full_name or (first_or_full is not None and last is None and first is None):
         if full_name and last is not None:
@@ -447,20 +722,23 @@ def predict_both_expr(
         if fn_arg is None:
             raise ValueError("Provide a full_name expression when `full_name=True`.")
         if use_geo:
+            tail_exprs = _prepare_geo_cov_exprs(
+                zip=zip,
+                county=county,
+                state=state,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+                age=age,
+                sex=sex,
+                party=party,
+                auto_fetch=auto_fetch,
+            )
             e = register_plugin_function(
                 plugin_path=PLUGIN_PATH,
                 function_name="predict_both_full_name_geo",
-                args=[
-                    _to_name_str_expr(fn_arg),
-                    _to_geo_expr(zip),
-                    _to_geo_expr(county),
-                    _to_geo_expr(state),
-                ],
-                kwargs={
-                    "prior": resolved_prior,
-                    "smoothing": resolved_smoothing,
-                    "include_geo_level": bool(include_geo_level),
-                },
+                args=[_to_name_str_expr(fn_arg), *tail_exprs],
+                kwargs=bifsg_kwargs,
                 is_elementwise=False,
                 is_deterministic=True,
             )
@@ -477,8 +755,9 @@ def predict_both_expr(
         resolved_last = last
         if resolved_first is None and resolved_last is None and not use_geo:
             raise ValueError(
-                "Provide at least one name expression (`first`, `last`, `full_name`) "
-                "or geographic expression (`zip`, `county`, `state`)."
+                "Provide at least one name expression (`first`, `last`, `full_name`), "
+                "geographic expression (`zip`, `county`, `state`, `tract`, `block_group`, `block`), "
+                "or covariate (`age`, `sex`, `party`)."
             )
         if use_geo:
             f_expr = (
@@ -491,21 +770,23 @@ def predict_both_expr(
                 if resolved_last is None
                 else _to_name_str_expr(resolved_last)
             )
+            tail_exprs = _prepare_geo_cov_exprs(
+                zip=zip,
+                county=county,
+                state=state,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+                age=age,
+                sex=sex,
+                party=party,
+                auto_fetch=auto_fetch,
+            )
             e = register_plugin_function(
                 plugin_path=PLUGIN_PATH,
                 function_name="predict_both_geo",
-                args=[
-                    f_expr,
-                    l_expr,
-                    _to_geo_expr(zip),
-                    _to_geo_expr(county),
-                    _to_geo_expr(state),
-                ],
-                kwargs={
-                    "prior": resolved_prior,
-                    "smoothing": resolved_smoothing,
-                    "include_geo_level": bool(include_geo_level),
-                },
+                args=[f_expr, l_expr, *tail_exprs],
+                kwargs=bifsg_kwargs,
                 is_elementwise=False,
                 is_deterministic=True,
             )
@@ -563,14 +844,13 @@ def _eval_series_columns(
     default_name: str = "prediction",
 ) -> pl.Series:
     """Evaluate a Polars plugin expression over mixed `pl.Series` / sequence / scalar args."""
-    geo_keys = {"zip", "county", "state"}
     coerced: list[tuple[str, Any]] = []
     for key, val in items:
         if isinstance(val, pl.Series) or val is None:
             coerced.append((key, val))
         elif is_sequence_like(val):
             raw_items = val.tolist() if hasattr(val, "tolist") else list(val)
-            conv = _scalar_geo_to_opt_str if key in geo_keys else _scalar_name_to_opt_str
+            conv = _scalar_geo_to_opt_str if key in _GEO_OR_COV_KEYS else _scalar_name_to_opt_str
             coerced.append(
                 (key, pl.Series(key, [conv(x) for x in raw_items], dtype=pl.String))
             )
@@ -606,7 +886,7 @@ def _eval_series_columns(
                 scalar_str = val.cast(pl.String).item()
                 expr_args[key] = pl.lit(scalar_str, dtype=pl.String)
         else:
-            conv = _scalar_geo_to_opt_str if key in geo_keys else _scalar_name_to_opt_str
+            conv = _scalar_geo_to_opt_str if key in _GEO_OR_COV_KEYS else _scalar_name_to_opt_str
             expr_args[key] = pl.lit(conv(val), dtype=pl.String)
 
     out_name = series_items[0][1].name or default_name
@@ -620,25 +900,86 @@ def _resolve_frame_geo(
     zip: str | int | float | pl.Expr | None = None,
     county: str | int | float | pl.Expr | None = None,
     state: str | int | float | pl.Expr | None = None,
+    tract: str | int | float | pl.Expr | None = None,
+    block_group: str | int | float | pl.Expr | None = None,
+    block: str | int | float | pl.Expr | None = None,
     auto_geo: bool = False,
-) -> tuple[Any, Any, Any]:
+) -> tuple[Any, Any, Any, Any, Any, Any]:
     from name2demo._io import resolve_geo_columns
 
-    col_zip = zip if isinstance(zip, str) else None
-    col_county = county if isinstance(county, str) else None
-    col_state = state if isinstance(state, str) else None
-
-    det_zip, det_county, det_state = resolve_geo_columns(
+    det_zip, det_county, det_state, det_tract, det_bg, det_block = resolve_geo_columns(
         columns,
-        zip=col_zip,
-        county=col_county,
-        state=col_state,
+        zip=zip if isinstance(zip, str) else None,
+        county=county if isinstance(county, str) else None,
+        state=state if isinstance(state, str) else None,
+        tract=tract if isinstance(tract, str) else None,
+        block_group=block_group if isinstance(block_group, str) else None,
+        block=block if isinstance(block, str) else None,
         auto_geo=auto_geo,
     )
     res_zip = det_zip if isinstance(zip, str) or zip is None else zip
     res_county = det_county if isinstance(county, str) or county is None else county
     res_state = det_state if isinstance(state, str) or state is None else state
-    return res_zip, res_county, res_state
+    res_tract = det_tract if isinstance(tract, str) or tract is None else tract
+    res_bg = det_bg if isinstance(block_group, str) or block_group is None else block_group
+    res_block = det_block if isinstance(block, str) or block is None else block
+    return res_zip, res_county, res_state, res_tract, res_bg, res_block
+
+
+def _resolve_frame_covariates(
+    columns: list[str],
+    *,
+    age: str | int | float | pl.Expr | None = None,
+    sex: str | int | float | pl.Expr | None = None,
+    party: str | int | float | pl.Expr | None = None,
+) -> tuple[Any, Any, Any]:
+    from name2demo._io import resolve_covariate_columns
+
+    det_age, det_sex, det_party = resolve_covariate_columns(
+        columns,
+        age=age if isinstance(age, str) else None,
+        sex=sex if isinstance(sex, str) else None,
+        party=party if isinstance(party, str) else None,
+    )
+    res_age = det_age if isinstance(age, str) or age is None else age
+    res_sex = det_sex if isinstance(sex, str) or sex is None else sex
+    res_party = det_party if isinstance(party, str) or party is None else party
+    return res_age, res_sex, res_party
+
+
+def _maybe_eager_fetch_frame(
+    frame: pl.DataFrame | pl.LazyFrame,
+    *,
+    state: Any,
+    county: Any,
+    tract: Any,
+    block_group: Any,
+    block: Any,
+    auto_fetch: bool,
+) -> bool:
+    """If `frame` is an eager DataFrame and `auto_fetch=True`, prefetch needed `.n2dblk` files once."""
+    if not auto_fetch or not isinstance(frame, pl.DataFrame):
+        return auto_fetch
+    if block is None and block_group is None:
+        return False
+
+    from name2demo._fetch import ensure_geo_cache_for_inputs
+
+    def _materialize(val: Any) -> Any:
+        if isinstance(val, str):
+            return frame[val]
+        if isinstance(val, pl.Expr):
+            return frame.select(val.alias("_v")).to_series()
+        return val
+
+    ensure_geo_cache_for_inputs(
+        state=_materialize(state),
+        county=_materialize(county),
+        tract=_materialize(tract),
+        block_group=_materialize(block_group),
+        block=_materialize(block),
+    )
+    return False
 
 
 def _append_geo_lookup(
@@ -648,26 +989,52 @@ def _append_geo_lookup(
     zip: str | int | float | pl.Expr | None = None,
     county: str | int | float | pl.Expr | None = None,
     state: str | int | float | pl.Expr | None = None,
+    tract: str | int | float | pl.Expr | None = None,
+    block_group: str | int | float | pl.Expr | None = None,
+    block: str | int | float | pl.Expr | None = None,
     prefix: str = "",
+    auto_fetch: bool = False,
 ):
     col_list = list(columns)
-    all_omitted = zip is None and county is None and state is None
-    res_zip, res_county, res_state = _resolve_frame_geo(
+    all_omitted = all(x is None for x in (zip, county, state, tract, block_group, block))
+    res_zip, res_county, res_state, res_tract, res_bg, res_block = _resolve_frame_geo(
         col_list,
         zip=zip,
         county=county,
         state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
         auto_geo=all_omitted,
     )
-    if res_zip is None and res_county is None and res_state is None:
+    if all(x is None for x in (res_zip, res_county, res_state, res_tract, res_bg, res_block)):
         raise ValueError(
             "Could not auto-detect geographic column(s) from your dataset.\n"
             f"Available columns: {col_list}\n"
-            "Please pass `zip=...`, `county=...`, or `state=...` explicitly."
+            "Please pass `zip=...`, `county=...`, `state=...`, `tract=...`, "
+            "`block_group=...`, or `block=...` explicitly."
         )
 
+    eff_auto_fetch = _maybe_eager_fetch_frame(
+        frame,
+        state=res_state,
+        county=res_county,
+        tract=res_tract,
+        block_group=res_bg,
+        block=res_block,
+        auto_fetch=auto_fetch,
+    )
+
     tmp_col = "__name2demo_geo_tmp__"
-    struct_expr = lookup_geo_expr(res_zip, res_county, res_state).alias(tmp_col)
+    struct_expr = lookup_geo_expr(
+        res_zip,
+        res_county,
+        res_state,
+        res_tract,
+        res_bg,
+        res_block,
+        auto_fetch=eff_auto_fetch,
+    ).alias(tmp_col)
     out_exprs = [pl.col(tmp_col).struct.field(f).alias(f"{prefix}{f}") for f in GEO_FIELDS]
     return frame.with_columns(struct_expr).with_columns(out_exprs).drop(tmp_col)
 
@@ -682,6 +1049,12 @@ def _append_flat_predictions(
     zip: str | int | float | pl.Expr | None = None,
     county: str | int | float | pl.Expr | None = None,
     state: str | int | float | pl.Expr | None = None,
+    tract: str | int | float | pl.Expr | None = None,
+    block_group: str | int | float | pl.Expr | None = None,
+    block: str | int | float | pl.Expr | None = None,
+    age: str | int | float | pl.Expr | None = None,
+    sex: str | int | float | pl.Expr | None = None,
+    party: str | int | float | pl.Expr | None = None,
     auto_geo: bool = False,
     tasks: tuple[str, ...] = ("gender", "race"),
     prefix: str = "",
@@ -690,6 +1063,8 @@ def _append_flat_predictions(
     prior: Any = None,
     smoothing: float | None = None,
     include_geo_level: bool = False,
+    party_priors: Any = None,
+    auto_fetch: bool = False,
 ):
     from name2demo._io import resolve_name_columns
 
@@ -702,20 +1077,50 @@ def _append_flat_predictions(
 
     resolved_prior = resolve_prior(prior)
     resolved_smoothing = validate_smoothing(smoothing)
+    resolved_party_priors = resolve_party_priors(party_priors)
 
-    res_zip, res_county, res_state = _resolve_frame_geo(
+    res_zip, res_county, res_state, res_tract, res_bg, res_block = _resolve_frame_geo(
         col_list,
         zip=zip,
         county=county,
         state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
         auto_geo=auto_geo,
     )
-    has_geo = any(x is not None for x in (res_zip, res_county, res_state))
+    res_age, res_sex, res_party = _resolve_frame_covariates(
+        col_list,
+        age=age,
+        sex=sex,
+        party=party,
+    )
+    has_geo_or_cov = any(
+        x is not None
+        for x in (
+            res_zip,
+            res_county,
+            res_state,
+            res_tract,
+            res_bg,
+            res_block,
+            res_age,
+            res_sex,
+            res_party,
+        )
+    )
 
     want_gender = "gender" in norm_tasks
     want_race = "race" in norm_tasks
 
-    if first is None and last is None and full_name is None and not want_gender and want_race and has_geo:
+    if (
+        first is None
+        and last is None
+        and full_name is None
+        and not want_gender
+        and want_race
+        and has_geo_or_cov
+    ):
         try:
             res_first, res_last, res_full = resolve_name_columns(
                 col_list,
@@ -735,7 +1140,33 @@ def _append_flat_predictions(
             tasks=norm_tasks,
         )
 
+    eff_auto_fetch = _maybe_eager_fetch_frame(
+        frame,
+        state=res_state,
+        county=res_county,
+        tract=res_tract,
+        block_group=res_bg,
+        block=res_block,
+        auto_fetch=auto_fetch,
+    )
+
     tmp_col = "__name2demo_struct_tmp__"
+    shared_kw = {
+        "zip": res_zip,
+        "county": res_county,
+        "state": res_state,
+        "tract": res_tract,
+        "block_group": res_bg,
+        "block": res_block,
+        "age": res_age,
+        "sex": res_sex,
+        "party": res_party,
+        "prior": resolved_prior,
+        "smoothing": resolved_smoothing,
+        "include_geo_level": include_geo_level,
+        "party_priors": resolved_party_priors,
+        "auto_fetch": eff_auto_fetch,
+    }
 
     if want_gender and want_race:
         if res_full is not None:
@@ -743,12 +1174,7 @@ def _append_flat_predictions(
                 pl.col(res_full),
                 gender_threshold=gender_threshold,
                 race_threshold=race_threshold,
-                zip=res_zip,
-                county=res_county,
-                state=res_state,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=include_geo_level,
+                **shared_kw,
             ).alias(tmp_col)
         elif res_first is not None and res_last is not None:
             struct_expr = predict_both_expr(
@@ -756,12 +1182,7 @@ def _append_flat_predictions(
                 pl.col(res_last),
                 gender_threshold=gender_threshold,
                 race_threshold=race_threshold,
-                zip=res_zip,
-                county=res_county,
-                state=res_state,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=include_geo_level,
+                **shared_kw,
             ).alias(tmp_col)
         elif res_first is not None:
             struct_expr = predict_both_expr(
@@ -769,12 +1190,7 @@ def _append_flat_predictions(
                 pl.lit(None, dtype=pl.String),
                 gender_threshold=gender_threshold,
                 race_threshold=race_threshold,
-                zip=res_zip,
-                county=res_county,
-                state=res_state,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=include_geo_level,
+                **shared_kw,
             ).alias(tmp_col)
         else:
             assert res_last is not None
@@ -783,12 +1199,7 @@ def _append_flat_predictions(
                 pl.col(res_last),
                 gender_threshold=gender_threshold,
                 race_threshold=race_threshold,
-                zip=res_zip,
-                county=res_county,
-                state=res_state,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=include_geo_level,
+                **shared_kw,
             ).alias(tmp_col)
 
         fields = BOTH_FIELDS + (("geo_level",) if include_geo_level else ())
@@ -831,57 +1242,32 @@ def _append_flat_predictions(
             pl.col(res_full),
             full_name=True,
             threshold=race_threshold,
-            zip=res_zip,
-            county=res_county,
-            state=res_state,
-            prior=resolved_prior,
-            smoothing=resolved_smoothing,
-            include_geo_level=include_geo_level,
+            **shared_kw,
         ).alias(tmp_col)
     elif res_first is not None and res_last is not None:
         struct_expr = predict_race_expr(
             pl.col(res_first),
             pl.col(res_last),
             threshold=race_threshold,
-            zip=res_zip,
-            county=res_county,
-            state=res_state,
-            prior=resolved_prior,
-            smoothing=resolved_smoothing,
-            include_geo_level=include_geo_level,
+            **shared_kw,
         ).alias(tmp_col)
     elif res_last is not None:
         struct_expr = predict_race_expr(
             pl.col(res_last),
             threshold=race_threshold,
-            zip=res_zip,
-            county=res_county,
-            state=res_state,
-            prior=resolved_prior,
-            smoothing=resolved_smoothing,
-            include_geo_level=include_geo_level,
+            **shared_kw,
         ).alias(tmp_col)
     elif res_first is not None:
         struct_expr = predict_race_expr(
             pl.col(res_first),
             pl.lit(None, dtype=pl.String),
             threshold=race_threshold,
-            zip=res_zip,
-            county=res_county,
-            state=res_state,
-            prior=resolved_prior,
-            smoothing=resolved_smoothing,
-            include_geo_level=include_geo_level,
+            **shared_kw,
         ).alias(tmp_col)
     else:
         struct_expr = predict_race_expr(
             threshold=race_threshold,
-            zip=res_zip,
-            county=res_county,
-            state=res_state,
-            prior=resolved_prior,
-            smoothing=resolved_smoothing,
-            include_geo_level=include_geo_level,
+            **shared_kw,
         ).alias(tmp_col)
 
     rename_map = {
@@ -918,8 +1304,21 @@ class Name2DemoExprNamespace:
         self,
         county: IntoExpr | int | float | None = None,
         state: IntoExpr | int | float | None = None,
+        tract: IntoExpr | int | float | None = None,
+        block_group: IntoExpr | int | float | None = None,
+        block: IntoExpr | int | float | None = None,
+        *,
+        auto_fetch: bool = False,
     ) -> pl.Expr:
-        return lookup_geo_expr(self._expr, county, state)
+        return lookup_geo_expr(
+            self._expr,
+            county,
+            state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            auto_fetch=auto_fetch,
+        )
 
     def predict_gender(
         self,
@@ -941,9 +1340,17 @@ class Name2DemoExprNamespace:
         zip: IntoExpr | int | float | None = None,
         county: IntoExpr | int | float | None = None,
         state: IntoExpr | int | float | None = None,
+        tract: IntoExpr | int | float | None = None,
+        block_group: IntoExpr | int | float | None = None,
+        block: IntoExpr | int | float | None = None,
+        age: IntoExpr | int | float | None = None,
+        sex: IntoExpr | int | float | None = None,
+        party: IntoExpr | int | float | None = None,
         prior: Any = None,
         smoothing: float | None = None,
         include_geo_level: bool = False,
+        party_priors: Any = None,
+        auto_fetch: bool = False,
     ) -> pl.Expr:
         return predict_race_expr(
             self._expr,
@@ -953,9 +1360,17 @@ class Name2DemoExprNamespace:
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             prior=prior,
             smoothing=smoothing,
             include_geo_level=include_geo_level,
+            party_priors=party_priors,
+            auto_fetch=auto_fetch,
         )
 
     def predict(
@@ -967,9 +1382,17 @@ class Name2DemoExprNamespace:
         zip: IntoExpr | int | float | None = None,
         county: IntoExpr | int | float | None = None,
         state: IntoExpr | int | float | None = None,
+        tract: IntoExpr | int | float | None = None,
+        block_group: IntoExpr | int | float | None = None,
+        block: IntoExpr | int | float | None = None,
+        age: IntoExpr | int | float | None = None,
+        sex: IntoExpr | int | float | None = None,
+        party: IntoExpr | int | float | None = None,
         prior: Any = None,
         smoothing: float | None = None,
         include_geo_level: bool = False,
+        party_priors: Any = None,
+        auto_fetch: bool = False,
     ) -> pl.Expr:
         return predict_both_expr(
             self._expr,
@@ -979,9 +1402,17 @@ class Name2DemoExprNamespace:
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             prior=prior,
             smoothing=smoothing,
             include_geo_level=include_geo_level,
+            party_priors=party_priors,
+            auto_fetch=auto_fetch,
         )
 
     def predict_from_full_name(
@@ -992,9 +1423,17 @@ class Name2DemoExprNamespace:
         zip: IntoExpr | int | float | None = None,
         county: IntoExpr | int | float | None = None,
         state: IntoExpr | int | float | None = None,
+        tract: IntoExpr | int | float | None = None,
+        block_group: IntoExpr | int | float | None = None,
+        block: IntoExpr | int | float | None = None,
+        age: IntoExpr | int | float | None = None,
+        sex: IntoExpr | int | float | None = None,
+        party: IntoExpr | int | float | None = None,
         prior: Any = None,
         smoothing: float | None = None,
         include_geo_level: bool = False,
+        party_priors: Any = None,
+        auto_fetch: bool = False,
     ) -> pl.Expr:
         return predict_both_expr(
             self._expr,
@@ -1004,9 +1443,17 @@ class Name2DemoExprNamespace:
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             prior=prior,
             smoothing=smoothing,
             include_geo_level=include_geo_level,
+            party_priors=party_priors,
+            auto_fetch=auto_fetch,
         )
 
 
@@ -1027,10 +1474,39 @@ class Name2DemoSeriesNamespace:
         self,
         county: Any = None,
         state: Any = None,
+        tract: Any = None,
+        block_group: Any = None,
+        block: Any = None,
+        *,
+        auto_fetch: bool = False,
     ) -> pl.Series:
+        if auto_fetch and (block is not None or block_group is not None):
+            from name2demo._fetch import ensure_geo_cache_for_inputs
+
+            ensure_geo_cache_for_inputs(
+                state=state,
+                county=county,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+            )
         return _eval_series_columns(
-            [("zip", self._series), ("county", county), ("state", state)],
-            lambda cols: lookup_geo_expr(cols["zip"], cols["county"], cols["state"]),
+            [
+                ("zip", self._series),
+                ("county", county),
+                ("state", state),
+                ("tract", tract),
+                ("block_group", block_group),
+                ("block", block),
+            ],
+            lambda cols: lookup_geo_expr(
+                cols["zip"],
+                cols["county"],
+                cols["state"],
+                cols["tract"],
+                cols["block_group"],
+                cols["block"],
+            ),
             default_name="geo",
         )
 
@@ -1061,18 +1537,37 @@ class Name2DemoSeriesNamespace:
         zip: Any = None,
         county: Any = None,
         state: Any = None,
+        tract: Any = None,
+        block_group: Any = None,
+        block: Any = None,
+        age: Any = None,
+        sex: Any = None,
+        party: Any = None,
         prior: Any = None,
         smoothing: float | None = None,
         include_geo_level: bool = False,
+        party_priors: Any = None,
+        auto_fetch: bool = False,
     ) -> pl.Series:
-        if (
-            zip is None
-            and county is None
-            and state is None
-            and prior is None
-            and smoothing is None
-            and not include_geo_level
-        ):
+        resolved_prior = resolve_prior(prior)
+        resolved_smoothing = validate_smoothing(smoothing)
+        resolved_party_priors = resolve_party_priors(party_priors)
+        use_geo = _uses_bifsg(
+            zip=zip,
+            county=county,
+            state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
+            resolved_prior=resolved_prior,
+            resolved_smoothing=resolved_smoothing,
+            resolved_party_priors=resolved_party_priors,
+            include_geo_level=include_geo_level,
+        )
+        if not use_geo:
             if last is None:
                 return _eval_series_expr(
                     self._series,
@@ -1084,68 +1579,66 @@ class Name2DemoSeriesNamespace:
                 other=last,
             )
 
-        if full_name:
-            if last is not None:
-                raise ValueError("Cannot pass `last` when `full_name=True`.")
-            return _eval_series_columns(
-                [
-                    ("full_name", self._series),
-                    ("zip", zip),
-                    ("county", county),
-                    ("state", state),
-                ],
-                lambda cols: predict_race_expr(
-                    cols["full_name"],
-                    full_name=True,
-                    threshold=threshold,
-                    zip=cols["zip"],
-                    county=cols["county"],
-                    state=cols["state"],
-                    prior=prior,
-                    smoothing=smoothing,
-                    include_geo_level=include_geo_level,
-                ),
+        if auto_fetch and (block is not None or block_group is not None):
+            from name2demo._fetch import ensure_geo_cache_for_inputs
+
+            ensure_geo_cache_for_inputs(
+                state=state,
+                county=county,
+                tract=tract,
+                block_group=block_group,
+                block=block,
             )
 
-        if last is None:
-            return _eval_series_columns(
-                [
-                    ("last", self._series),
-                    ("zip", zip),
-                    ("county", county),
-                    ("state", state),
-                ],
-                lambda cols: predict_race_expr(
-                    cols["last"],
-                    threshold=threshold,
-                    zip=cols["zip"],
-                    county=cols["county"],
-                    state=cols["state"],
-                    prior=prior,
-                    smoothing=smoothing,
-                    include_geo_level=include_geo_level,
-                ),
-            )
+        extra_items = [
+            ("zip", zip),
+            ("county", county),
+            ("state", state),
+            ("tract", tract),
+            ("block_group", block_group),
+            ("block", block),
+            ("age", age),
+            ("sex", sex),
+            ("party", party),
+        ]
 
-        return _eval_series_columns(
-            [
-                ("first", self._series),
-                ("last", last),
-                ("zip", zip),
-                ("county", county),
-                ("state", state),
-            ],
-            lambda cols: predict_race_expr(
-                cols["first"],
-                cols["last"],
+        def _call_expr(cols: dict[str, pl.Expr], *name_args: pl.Expr, fn: bool = False) -> pl.Expr:
+            return predict_race_expr(
+                *name_args,
+                full_name=fn,
                 threshold=threshold,
                 zip=cols["zip"],
                 county=cols["county"],
                 state=cols["state"],
-                prior=prior,
-                smoothing=smoothing,
+                tract=cols["tract"],
+                block_group=cols["block_group"],
+                block=cols["block"],
+                age=cols["age"],
+                sex=cols["sex"],
+                party=cols["party"],
+                prior=resolved_prior,
+                smoothing=resolved_smoothing,
                 include_geo_level=include_geo_level,
-            ),
+                party_priors=resolved_party_priors,
+            )
+
+        if full_name:
+            if last is not None:
+                raise ValueError("Cannot pass `last` when `full_name=True`.")
+            return _eval_series_columns(
+                [("full_name", self._series), *extra_items],
+                lambda cols: _call_expr(cols, cols["full_name"], fn=True),
+            )
+
+        if last is None:
+            return _eval_series_columns(
+                [("last", self._series), *extra_items],
+                lambda cols: _call_expr(cols, cols["last"]),
+            )
+
+        return _eval_series_columns(
+            [("first", self._series), ("last", last), *extra_items],
+            lambda cols: _call_expr(cols, cols["first"], cols["last"]),
         )
 
     def predict(
@@ -1157,18 +1650,37 @@ class Name2DemoSeriesNamespace:
         zip: Any = None,
         county: Any = None,
         state: Any = None,
+        tract: Any = None,
+        block_group: Any = None,
+        block: Any = None,
+        age: Any = None,
+        sex: Any = None,
+        party: Any = None,
         prior: Any = None,
         smoothing: float | None = None,
         include_geo_level: bool = False,
+        party_priors: Any = None,
+        auto_fetch: bool = False,
     ) -> pl.Series:
-        if (
-            zip is None
-            and county is None
-            and state is None
-            and prior is None
-            and smoothing is None
-            and not include_geo_level
-        ):
+        resolved_prior = resolve_prior(prior)
+        resolved_smoothing = validate_smoothing(smoothing)
+        resolved_party_priors = resolve_party_priors(party_priors)
+        use_geo = _uses_bifsg(
+            zip=zip,
+            county=county,
+            state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
+            resolved_prior=resolved_prior,
+            resolved_smoothing=resolved_smoothing,
+            resolved_party_priors=resolved_party_priors,
+            include_geo_level=include_geo_level,
+        )
+        if not use_geo:
             if last is None:
                 return _eval_series_expr(
                     self._series,
@@ -1187,48 +1699,59 @@ class Name2DemoSeriesNamespace:
                 other=last,
             )
 
-        if last is None:
-            return _eval_series_columns(
-                [
-                    ("full_name", self._series),
-                    ("zip", zip),
-                    ("county", county),
-                    ("state", state),
-                ],
-                lambda cols: predict_both_expr(
-                    cols["full_name"],
-                    full_name=True,
-                    gender_threshold=gender_threshold,
-                    race_threshold=race_threshold,
-                    zip=cols["zip"],
-                    county=cols["county"],
-                    state=cols["state"],
-                    prior=prior,
-                    smoothing=smoothing,
-                    include_geo_level=include_geo_level,
-                ),
+        if auto_fetch and (block is not None or block_group is not None):
+            from name2demo._fetch import ensure_geo_cache_for_inputs
+
+            ensure_geo_cache_for_inputs(
+                state=state,
+                county=county,
+                tract=tract,
+                block_group=block_group,
+                block=block,
             )
 
-        return _eval_series_columns(
-            [
-                ("first", self._series),
-                ("last", last),
-                ("zip", zip),
-                ("county", county),
-                ("state", state),
-            ],
-            lambda cols: predict_both_expr(
-                cols["first"],
-                cols["last"],
+        extra_items = [
+            ("zip", zip),
+            ("county", county),
+            ("state", state),
+            ("tract", tract),
+            ("block_group", block_group),
+            ("block", block),
+            ("age", age),
+            ("sex", sex),
+            ("party", party),
+        ]
+
+        def _call_both(cols: dict[str, pl.Expr], *name_args: pl.Expr, fn: bool = False) -> pl.Expr:
+            return predict_both_expr(
+                *name_args,
+                full_name=fn,
                 gender_threshold=gender_threshold,
                 race_threshold=race_threshold,
                 zip=cols["zip"],
                 county=cols["county"],
                 state=cols["state"],
-                prior=prior,
-                smoothing=smoothing,
+                tract=cols["tract"],
+                block_group=cols["block_group"],
+                block=cols["block"],
+                age=cols["age"],
+                sex=cols["sex"],
+                party=cols["party"],
+                prior=resolved_prior,
+                smoothing=resolved_smoothing,
                 include_geo_level=include_geo_level,
-            ),
+                party_priors=resolved_party_priors,
+            )
+
+        if last is None:
+            return _eval_series_columns(
+                [("full_name", self._series), *extra_items],
+                lambda cols: _call_both(cols, cols["full_name"], fn=True),
+            )
+
+        return _eval_series_columns(
+            [("first", self._series), ("last", last), *extra_items],
+            lambda cols: _call_both(cols, cols["first"], cols["last"]),
         )
 
 
@@ -1244,8 +1767,12 @@ class Name2DemoDataFrameNamespace:
         zip: str | int | float | pl.Expr | None = None,
         county: str | int | float | pl.Expr | None = None,
         state: str | int | float | pl.Expr | None = None,
+        tract: str | int | float | pl.Expr | None = None,
+        block_group: str | int | float | pl.Expr | None = None,
+        block: str | int | float | pl.Expr | None = None,
         *,
         prefix: str = "",
+        auto_fetch: bool = False,
     ) -> pl.DataFrame:
         return _append_geo_lookup(
             self._df,
@@ -1253,7 +1780,11 @@ class Name2DemoDataFrameNamespace:
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
             prefix=prefix,
+            auto_fetch=auto_fetch,
         )
 
     def predict_gender(
@@ -1285,12 +1816,20 @@ class Name2DemoDataFrameNamespace:
         zip: str | int | float | pl.Expr | None = None,
         county: str | int | float | pl.Expr | None = None,
         state: str | int | float | pl.Expr | None = None,
+        tract: str | int | float | pl.Expr | None = None,
+        block_group: str | int | float | pl.Expr | None = None,
+        block: str | int | float | pl.Expr | None = None,
+        age: str | int | float | pl.Expr | None = None,
+        sex: str | int | float | pl.Expr | None = None,
+        party: str | int | float | pl.Expr | None = None,
         auto_geo: bool = False,
         prefix: str = "",
         threshold: float | None = None,
         prior: Any = None,
         smoothing: float | None = None,
         include_geo_level: bool = False,
+        party_priors: Any = None,
+        auto_fetch: bool = False,
     ) -> pl.DataFrame:
         return _append_flat_predictions(
             self._df,
@@ -1301,6 +1840,12 @@ class Name2DemoDataFrameNamespace:
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             auto_geo=auto_geo,
             tasks=("race",),
             prefix=prefix,
@@ -1308,6 +1853,8 @@ class Name2DemoDataFrameNamespace:
             prior=prior,
             smoothing=smoothing,
             include_geo_level=include_geo_level,
+            party_priors=party_priors,
+            auto_fetch=auto_fetch,
         )
 
     def predict(
@@ -1319,6 +1866,12 @@ class Name2DemoDataFrameNamespace:
         zip: str | int | float | pl.Expr | None = None,
         county: str | int | float | pl.Expr | None = None,
         state: str | int | float | pl.Expr | None = None,
+        tract: str | int | float | pl.Expr | None = None,
+        block_group: str | int | float | pl.Expr | None = None,
+        block: str | int | float | pl.Expr | None = None,
+        age: str | int | float | pl.Expr | None = None,
+        sex: str | int | float | pl.Expr | None = None,
+        party: str | int | float | pl.Expr | None = None,
         auto_geo: bool = False,
         tasks: tuple[str, ...] = ("gender", "race"),
         prefix: str = "",
@@ -1327,6 +1880,8 @@ class Name2DemoDataFrameNamespace:
         prior: Any = None,
         smoothing: float | None = None,
         include_geo_level: bool = False,
+        party_priors: Any = None,
+        auto_fetch: bool = False,
     ) -> pl.DataFrame:
         return _append_flat_predictions(
             self._df,
@@ -1337,6 +1892,12 @@ class Name2DemoDataFrameNamespace:
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             auto_geo=auto_geo,
             tasks=tasks,
             prefix=prefix,
@@ -1345,6 +1906,8 @@ class Name2DemoDataFrameNamespace:
             prior=prior,
             smoothing=smoothing,
             include_geo_level=include_geo_level,
+            party_priors=party_priors,
+            auto_fetch=auto_fetch,
         )
 
 
@@ -1360,8 +1923,12 @@ class Name2DemoLazyFrameNamespace:
         zip: str | int | float | pl.Expr | None = None,
         county: str | int | float | pl.Expr | None = None,
         state: str | int | float | pl.Expr | None = None,
+        tract: str | int | float | pl.Expr | None = None,
+        block_group: str | int | float | pl.Expr | None = None,
+        block: str | int | float | pl.Expr | None = None,
         *,
         prefix: str = "",
+        auto_fetch: bool = False,
     ) -> pl.LazyFrame:
         return _append_geo_lookup(
             self._lf,
@@ -1369,7 +1936,11 @@ class Name2DemoLazyFrameNamespace:
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
             prefix=prefix,
+            auto_fetch=auto_fetch,
         )
 
     def predict_gender(
@@ -1401,12 +1972,20 @@ class Name2DemoLazyFrameNamespace:
         zip: str | int | float | pl.Expr | None = None,
         county: str | int | float | pl.Expr | None = None,
         state: str | int | float | pl.Expr | None = None,
+        tract: str | int | float | pl.Expr | None = None,
+        block_group: str | int | float | pl.Expr | None = None,
+        block: str | int | float | pl.Expr | None = None,
+        age: str | int | float | pl.Expr | None = None,
+        sex: str | int | float | pl.Expr | None = None,
+        party: str | int | float | pl.Expr | None = None,
         auto_geo: bool = False,
         prefix: str = "",
         threshold: float | None = None,
         prior: Any = None,
         smoothing: float | None = None,
         include_geo_level: bool = False,
+        party_priors: Any = None,
+        auto_fetch: bool = False,
     ) -> pl.LazyFrame:
         return _append_flat_predictions(
             self._lf,
@@ -1417,6 +1996,12 @@ class Name2DemoLazyFrameNamespace:
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             auto_geo=auto_geo,
             tasks=("race",),
             prefix=prefix,
@@ -1424,6 +2009,8 @@ class Name2DemoLazyFrameNamespace:
             prior=prior,
             smoothing=smoothing,
             include_geo_level=include_geo_level,
+            party_priors=party_priors,
+            auto_fetch=auto_fetch,
         )
 
     def predict(
@@ -1435,6 +2022,12 @@ class Name2DemoLazyFrameNamespace:
         zip: str | int | float | pl.Expr | None = None,
         county: str | int | float | pl.Expr | None = None,
         state: str | int | float | pl.Expr | None = None,
+        tract: str | int | float | pl.Expr | None = None,
+        block_group: str | int | float | pl.Expr | None = None,
+        block: str | int | float | pl.Expr | None = None,
+        age: str | int | float | pl.Expr | None = None,
+        sex: str | int | float | pl.Expr | None = None,
+        party: str | int | float | pl.Expr | None = None,
         auto_geo: bool = False,
         tasks: tuple[str, ...] = ("gender", "race"),
         prefix: str = "",
@@ -1443,6 +2036,8 @@ class Name2DemoLazyFrameNamespace:
         prior: Any = None,
         smoothing: float | None = None,
         include_geo_level: bool = False,
+        party_priors: Any = None,
+        auto_fetch: bool = False,
     ) -> pl.LazyFrame:
         return _append_flat_predictions(
             self._lf,
@@ -1453,6 +2048,12 @@ class Name2DemoLazyFrameNamespace:
             zip=zip,
             county=county,
             state=state,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+            age=age,
+            sex=sex,
+            party=party,
             auto_geo=auto_geo,
             tasks=tasks,
             prefix=prefix,
@@ -1461,4 +2062,6 @@ class Name2DemoLazyFrameNamespace:
             prior=prior,
             smoothing=smoothing,
             include_geo_level=include_geo_level,
+            party_priors=party_priors,
+            auto_fetch=auto_fetch,
         )

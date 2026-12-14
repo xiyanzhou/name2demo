@@ -1,4 +1,4 @@
-"""Optional first-class Pandas integration backed directly by the Rust engine."""
+"""Optional pandas integration backed by the Rust engine."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from name2demo import _name2demo as _rust
 from name2demo._polars import (
     _scalar_geo_to_opt_str,
     _scalar_name_to_opt_str,
+    _uses_bifsg,
     is_sequence_like,
+    resolve_party_priors,
     resolve_prior,
     validate_smoothing,
 )
@@ -102,16 +104,36 @@ def lookup_geo_pandas(
     zip: Any = None,
     county: Any = None,
     state: Any = None,
+    tract: Any = None,
+    block_group: Any = None,
+    block: Any = None,
+    *,
+    auto_fetch: bool = False,
 ) -> Any:
     import pandas as pd
 
-    ref, target_len = _find_ref_and_len(zip, county, state)
+    if auto_fetch and (block is not None or block_group is not None):
+        from name2demo._fetch import ensure_geo_cache_for_inputs
+
+        ensure_geo_cache_for_inputs(
+            state=state,
+            county=county,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+        )
+
+    ref, target_len = _find_ref_and_len(zip, county, state, tract, block_group, block)
     index = ref.index if is_pandas_series(ref) else None
 
-    z_vals = _geo_to_batch_arg(zip, target_len)
-    c_vals = _geo_to_batch_arg(county, target_len)
-    s_vals = _geo_to_batch_arg(state, target_len)
-    cols = _rust.lookup_geo_batch_py(zip=z_vals, county=c_vals, state=s_vals)
+    cols = _rust.lookup_geo_batch_py(
+        zip=_geo_to_batch_arg(zip, target_len),
+        county=_geo_to_batch_arg(county, target_len),
+        state=_geo_to_batch_arg(state, target_len),
+        tract=_geo_to_batch_arg(tract, target_len),
+        block_group=_geo_to_batch_arg(block_group, target_len),
+        block=_geo_to_batch_arg(block, target_len),
+    )
     return pd.DataFrame(cols, index=index)
 
 
@@ -147,6 +169,51 @@ def predict_gender_pandas(
     )
 
 
+def _prepare_pd_bifsg_kwargs(
+    *,
+    target_len: int,
+    zip: Any,
+    county: Any,
+    state: Any,
+    tract: Any,
+    block_group: Any,
+    block: Any,
+    age: Any,
+    sex: Any,
+    party: Any,
+    resolved_prior: Any,
+    resolved_smoothing: Any,
+    include_geo_level: bool,
+    resolved_party_priors: Any,
+    auto_fetch: bool,
+) -> dict[str, Any]:
+    if auto_fetch and (block is not None or block_group is not None):
+        from name2demo._fetch import ensure_geo_cache_for_inputs
+
+        ensure_geo_cache_for_inputs(
+            state=state,
+            county=county,
+            tract=tract,
+            block_group=block_group,
+            block=block,
+        )
+    return {
+        "zip": _geo_to_batch_arg(zip, target_len),
+        "county": _geo_to_batch_arg(county, target_len),
+        "state": _geo_to_batch_arg(state, target_len),
+        "tract": _geo_to_batch_arg(tract, target_len),
+        "block_group": _geo_to_batch_arg(block_group, target_len),
+        "block": _geo_to_batch_arg(block, target_len),
+        "age": _geo_to_batch_arg(age, target_len),
+        "sex": _geo_to_batch_arg(sex, target_len),
+        "party": _geo_to_batch_arg(party, target_len),
+        "prior": resolved_prior,
+        "smoothing": resolved_smoothing,
+        "include_geo_level": bool(include_geo_level),
+        "party_priors": resolved_party_priors,
+    }
+
+
 def predict_race_pandas(
     first: Any = None,
     last: Any = None,
@@ -156,71 +223,89 @@ def predict_race_pandas(
     zip: Any = None,
     county: Any = None,
     state: Any = None,
+    tract: Any = None,
+    block_group: Any = None,
+    block: Any = None,
+    age: Any = None,
+    sex: Any = None,
+    party: Any = None,
     prior: Any = None,
     smoothing: float | None = None,
     include_geo_level: bool = False,
+    party_priors: Any = None,
+    auto_fetch: bool = False,
 ) -> Any:
     import pandas as pd
 
     resolved_prior = resolve_prior(prior)
     resolved_smoothing = validate_smoothing(smoothing)
-    use_geo = (
-        any(
-            x is not None
-            for x in (zip, county, state, resolved_prior, resolved_smoothing)
-        )
-        or bool(include_geo_level)
+    resolved_party_priors = resolve_party_priors(party_priors)
+    use_geo = _uses_bifsg(
+        zip=zip,
+        county=county,
+        state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
+        age=age,
+        sex=sex,
+        party=party,
+        resolved_prior=resolved_prior,
+        resolved_smoothing=resolved_smoothing,
+        resolved_party_priors=resolved_party_priors,
+        include_geo_level=include_geo_level,
     )
 
-    ref, target_len = _find_ref_and_len(full_name, first, last, zip, county, state)
+    ref, target_len = _find_ref_and_len(
+        full_name,
+        first,
+        last,
+        zip,
+        county,
+        state,
+        tract,
+        block_group,
+        block,
+        age,
+        sex,
+        party,
+    )
     index = ref.index if is_pandas_series(ref) else None
-
-    z_vals = _geo_to_batch_arg(zip, target_len)
-    c_vals = _geo_to_batch_arg(county, target_len)
-    s_vals = _geo_to_batch_arg(state, target_len)
+    bifsg_kw = _prepare_pd_bifsg_kwargs(
+        target_len=target_len,
+        zip=zip,
+        county=county,
+        state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
+        age=age,
+        sex=sex,
+        party=party,
+        resolved_prior=resolved_prior,
+        resolved_smoothing=resolved_smoothing,
+        include_geo_level=include_geo_level,
+        resolved_party_priors=resolved_party_priors,
+        auto_fetch=auto_fetch,
+    )
 
     if full_name is not None:
         fn_vals = _name_to_batch_arg(full_name, target_len)
         if use_geo:
-            cols = _rust.predict_race_batch_py(
-                full_name=fn_vals,
-                zip=z_vals,
-                county=c_vals,
-                state=s_vals,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=bool(include_geo_level),
-            )
+            cols = _rust.predict_race_batch_py(full_name=fn_vals, **bifsg_kw)
         else:
             cols = _rust.predict_race_batch_py(full_name=fn_vals)
     elif first is not None and last is not None:
         f_vals = _name_to_batch_arg(first, target_len)
         l_vals = _name_to_batch_arg(last, target_len)
         if use_geo:
-            cols = _rust.predict_race_batch_py(
-                first=f_vals,
-                last=l_vals,
-                zip=z_vals,
-                county=c_vals,
-                state=s_vals,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=bool(include_geo_level),
-            )
+            cols = _rust.predict_race_batch_py(first=f_vals, last=l_vals, **bifsg_kw)
         else:
             cols = _rust.predict_race_batch_py(first=f_vals, last=l_vals)
     elif last is not None:
         l_vals = _name_to_batch_arg(last, target_len)
         if use_geo:
-            cols = _rust.predict_race_batch_py(
-                last=l_vals,
-                zip=z_vals,
-                county=c_vals,
-                state=s_vals,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=bool(include_geo_level),
-            )
+            cols = _rust.predict_race_batch_py(last=l_vals, **bifsg_kw)
         else:
             cols = _rust.predict_race_batch_py(last=l_vals)
     elif first is not None:
@@ -229,29 +314,18 @@ def predict_race_pandas(
         assert f_vals is not None
         empty_last = [None] * len(f_vals)
         if use_geo:
-            cols = _rust.predict_race_batch_py(
-                first=f_vals,
-                last=empty_last,
-                zip=z_vals,
-                county=c_vals,
-                state=s_vals,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=bool(include_geo_level),
-            )
+            cols = _rust.predict_race_batch_py(first=f_vals, last=empty_last, **bifsg_kw)
         else:
             cols = _rust.predict_race_batch_py(first=f_vals, last=empty_last)
-    elif any(x is not None for x in (zip, county, state)):
-        cols = _rust.predict_race_batch_py(
-            zip=z_vals,
-            county=c_vals,
-            state=s_vals,
-            prior=resolved_prior,
-            smoothing=resolved_smoothing,
-            include_geo_level=bool(include_geo_level),
-        )
+    elif any(
+        x is not None
+        for x in (zip, county, state, tract, block_group, block, age, sex, party)
+    ):
+        cols = _rust.predict_race_batch_py(**bifsg_kw)
     else:
-        raise ValueError("Provide `last`, `(first, last)`, `full_name`, or geographic inputs.")
+        raise ValueError(
+            "Provide `last`, `(first, last)`, `full_name`, geographic inputs, or covariates."
+        )
 
     return _apply_pd_threshold(
         pd.DataFrame(cols, index=index),
@@ -271,99 +345,105 @@ def predict_both_pandas(
     zip: Any = None,
     county: Any = None,
     state: Any = None,
+    tract: Any = None,
+    block_group: Any = None,
+    block: Any = None,
+    age: Any = None,
+    sex: Any = None,
+    party: Any = None,
     prior: Any = None,
     smoothing: float | None = None,
     include_geo_level: bool = False,
+    party_priors: Any = None,
+    auto_fetch: bool = False,
 ) -> Any:
     import pandas as pd
 
     resolved_prior = resolve_prior(prior)
     resolved_smoothing = validate_smoothing(smoothing)
-    use_geo = (
-        any(
-            x is not None
-            for x in (zip, county, state, resolved_prior, resolved_smoothing)
-        )
-        or bool(include_geo_level)
+    resolved_party_priors = resolve_party_priors(party_priors)
+    use_geo = _uses_bifsg(
+        zip=zip,
+        county=county,
+        state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
+        age=age,
+        sex=sex,
+        party=party,
+        resolved_prior=resolved_prior,
+        resolved_smoothing=resolved_smoothing,
+        resolved_party_priors=resolved_party_priors,
+        include_geo_level=include_geo_level,
     )
 
-    ref, target_len = _find_ref_and_len(full_name, first, last, zip, county, state)
+    ref, target_len = _find_ref_and_len(
+        full_name,
+        first,
+        last,
+        zip,
+        county,
+        state,
+        tract,
+        block_group,
+        block,
+        age,
+        sex,
+        party,
+    )
     index = ref.index if is_pandas_series(ref) else None
-
-    z_vals = _geo_to_batch_arg(zip, target_len)
-    c_vals = _geo_to_batch_arg(county, target_len)
-    s_vals = _geo_to_batch_arg(state, target_len)
+    bifsg_kw = _prepare_pd_bifsg_kwargs(
+        target_len=target_len,
+        zip=zip,
+        county=county,
+        state=state,
+        tract=tract,
+        block_group=block_group,
+        block=block,
+        age=age,
+        sex=sex,
+        party=party,
+        resolved_prior=resolved_prior,
+        resolved_smoothing=resolved_smoothing,
+        include_geo_level=include_geo_level,
+        resolved_party_priors=resolved_party_priors,
+        auto_fetch=auto_fetch,
+    )
 
     if full_name is not None:
         fn_vals = _name_to_batch_arg(full_name, target_len)
         if use_geo:
-            cols = _rust.predict_both_batch_py(
-                full_name=fn_vals,
-                zip=z_vals,
-                county=c_vals,
-                state=s_vals,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=bool(include_geo_level),
-            )
+            cols = _rust.predict_both_batch_py(full_name=fn_vals, **bifsg_kw)
         else:
             cols = _rust.predict_both_batch_py(full_name=fn_vals)
     elif first is not None and last is not None:
         f_vals = _name_to_batch_arg(first, target_len)
         l_vals = _name_to_batch_arg(last, target_len)
         if use_geo:
-            cols = _rust.predict_both_batch_py(
-                first=f_vals,
-                last=l_vals,
-                zip=z_vals,
-                county=c_vals,
-                state=s_vals,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=bool(include_geo_level),
-            )
+            cols = _rust.predict_both_batch_py(first=f_vals, last=l_vals, **bifsg_kw)
         else:
             cols = _rust.predict_both_batch_py(first=f_vals, last=l_vals)
     elif first is not None:
         f_vals = _name_to_batch_arg(first, target_len)
         if use_geo:
-            cols = _rust.predict_both_batch_py(
-                first=f_vals,
-                zip=z_vals,
-                county=c_vals,
-                state=s_vals,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=bool(include_geo_level),
-            )
+            cols = _rust.predict_both_batch_py(first=f_vals, **bifsg_kw)
         else:
             cols = _rust.predict_both_batch_py(first=f_vals)
     elif last is not None:
         l_vals = _name_to_batch_arg(last, target_len)
         if use_geo:
-            cols = _rust.predict_both_batch_py(
-                last=l_vals,
-                zip=z_vals,
-                county=c_vals,
-                state=s_vals,
-                prior=resolved_prior,
-                smoothing=resolved_smoothing,
-                include_geo_level=bool(include_geo_level),
-            )
+            cols = _rust.predict_both_batch_py(last=l_vals, **bifsg_kw)
         else:
             cols = _rust.predict_both_batch_py(last=l_vals)
-    elif any(x is not None for x in (zip, county, state)):
-        cols = _rust.predict_both_batch_py(
-            zip=z_vals,
-            county=c_vals,
-            state=s_vals,
-            prior=resolved_prior,
-            smoothing=resolved_smoothing,
-            include_geo_level=bool(include_geo_level),
-        )
+    elif any(
+        x is not None
+        for x in (zip, county, state, tract, block_group, block, age, sex, party)
+    ):
+        cols = _rust.predict_both_batch_py(**bifsg_kw)
     else:
         raise ValueError(
-            "Provide `first`, `last`, `(first, last)`, `full_name`, or geographic inputs."
+            "Provide `first`, `last`, `(first, last)`, `full_name`, geographic inputs, or covariates."
         )
 
     df = pd.DataFrame(cols, index=index)
@@ -403,12 +483,21 @@ def register_pandas_accessors() -> bool:
 
     import pandas as pd
 
-    from name2demo._io import resolve_geo_columns, resolve_name_columns
+    from name2demo._io import resolve_covariate_columns, resolve_geo_columns, resolve_name_columns
 
-    def _resolve_pd_geo_input(df: pd.DataFrame, col_names: list[str], val: Any) -> Any:
-        if val is None or isinstance(val, str):
-            return df[val] if val is not None else None
-        return val
+    def _resolve_pd_col_or_val(df: pd.DataFrame, resolved_col: str | None, orig_val: Any) -> Any:
+        if isinstance(orig_val, str) or orig_val is None:
+            return df[resolved_col] if resolved_col is not None else None
+        return orig_val
+
+    def _broadcast_first_scalar_for_df(df: pd.DataFrame, args: dict[str, Any]) -> None:
+        if any(is_pandas_series(v) for v in args.values()):
+            return
+        n = len(df)
+        for key, val in args.items():
+            if val is not None:
+                args[key] = pd.Series([_scalar_geo_to_opt_str(val)] * n, index=df.index)
+                return
 
     @pd.api.extensions.register_series_accessor("name2demo")
     class Name2DemoPandasSeriesAccessor:
@@ -425,8 +514,21 @@ def register_pandas_accessors() -> bool:
             self,
             county: Any = None,
             state: Any = None,
+            tract: Any = None,
+            block_group: Any = None,
+            block: Any = None,
+            *,
+            auto_fetch: bool = False,
         ) -> pd.DataFrame:
-            return lookup_geo_pandas(zip=self._obj, county=county, state=state)
+            return lookup_geo_pandas(
+                zip=self._obj,
+                county=county,
+                state=state,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+                auto_fetch=auto_fetch,
+            )
 
         def predict_gender(
             self,
@@ -450,45 +552,42 @@ def register_pandas_accessors() -> bool:
             zip: Any = None,
             county: Any = None,
             state: Any = None,
+            tract: Any = None,
+            block_group: Any = None,
+            block: Any = None,
+            age: Any = None,
+            sex: Any = None,
+            party: Any = None,
             prior: Any = None,
             smoothing: float | None = None,
             include_geo_level: bool = False,
+            party_priors: Any = None,
+            auto_fetch: bool = False,
         ) -> pd.DataFrame:
+            kw = {
+                "threshold": threshold,
+                "zip": zip,
+                "county": county,
+                "state": state,
+                "tract": tract,
+                "block_group": block_group,
+                "block": block,
+                "age": age,
+                "sex": sex,
+                "party": party,
+                "prior": prior,
+                "smoothing": smoothing,
+                "include_geo_level": include_geo_level,
+                "party_priors": party_priors,
+                "auto_fetch": auto_fetch,
+            }
             if full_name:
                 if last is not None:
                     raise ValueError("Cannot pass `last` when `full_name=True`.")
-                return predict_race_pandas(
-                    full_name=self._obj,
-                    threshold=threshold,
-                    zip=zip,
-                    county=county,
-                    state=state,
-                    prior=prior,
-                    smoothing=smoothing,
-                    include_geo_level=include_geo_level,
-                )
+                return predict_race_pandas(full_name=self._obj, **kw)
             if last is None:
-                return predict_race_pandas(
-                    last=self._obj,
-                    threshold=threshold,
-                    zip=zip,
-                    county=county,
-                    state=state,
-                    prior=prior,
-                    smoothing=smoothing,
-                    include_geo_level=include_geo_level,
-                )
-            return predict_race_pandas(
-                first=self._obj,
-                last=last,
-                threshold=threshold,
-                zip=zip,
-                county=county,
-                state=state,
-                prior=prior,
-                smoothing=smoothing,
-                include_geo_level=include_geo_level,
-            )
+                return predict_race_pandas(last=self._obj, **kw)
+            return predict_race_pandas(first=self._obj, last=last, **kw)
 
         def predict(
             self,
@@ -499,34 +598,39 @@ def register_pandas_accessors() -> bool:
             zip: Any = None,
             county: Any = None,
             state: Any = None,
+            tract: Any = None,
+            block_group: Any = None,
+            block: Any = None,
+            age: Any = None,
+            sex: Any = None,
+            party: Any = None,
             prior: Any = None,
             smoothing: float | None = None,
             include_geo_level: bool = False,
+            party_priors: Any = None,
+            auto_fetch: bool = False,
         ) -> pd.DataFrame:
+            kw = {
+                "gender_threshold": gender_threshold,
+                "race_threshold": race_threshold,
+                "zip": zip,
+                "county": county,
+                "state": state,
+                "tract": tract,
+                "block_group": block_group,
+                "block": block,
+                "age": age,
+                "sex": sex,
+                "party": party,
+                "prior": prior,
+                "smoothing": smoothing,
+                "include_geo_level": include_geo_level,
+                "party_priors": party_priors,
+                "auto_fetch": auto_fetch,
+            }
             if last is None:
-                return predict_both_pandas(
-                    full_name=self._obj,
-                    gender_threshold=gender_threshold,
-                    race_threshold=race_threshold,
-                    zip=zip,
-                    county=county,
-                    state=state,
-                    prior=prior,
-                    smoothing=smoothing,
-                    include_geo_level=include_geo_level,
-                )
-            return predict_both_pandas(
-                first=self._obj,
-                last=last,
-                gender_threshold=gender_threshold,
-                race_threshold=race_threshold,
-                zip=zip,
-                county=county,
-                state=state,
-                prior=prior,
-                smoothing=smoothing,
-                include_geo_level=include_geo_level,
-            )
+                return predict_both_pandas(full_name=self._obj, **kw)
+            return predict_both_pandas(first=self._obj, last=last, **kw)
 
     @pd.api.extensions.register_dataframe_accessor("name2demo")
     class Name2DemoPandasDataFrameAccessor:
@@ -538,36 +642,42 @@ def register_pandas_accessors() -> bool:
             zip: str | int | float | None = None,
             county: str | int | float | None = None,
             state: str | int | float | None = None,
+            tract: str | int | float | None = None,
+            block_group: str | int | float | None = None,
+            block: str | int | float | None = None,
             *,
             prefix: str = "",
+            auto_fetch: bool = False,
         ) -> pd.DataFrame:
             col_names = [str(c) for c in self._obj.columns]
-            all_omitted = zip is None and county is None and state is None
-            res_zip, res_county, res_state = resolve_geo_columns(
+            all_omitted = all(
+                x is None for x in (zip, county, state, tract, block_group, block)
+            )
+            det_zip, det_county, det_state, det_tract, det_bg, det_block = resolve_geo_columns(
                 col_names,
                 zip=zip if isinstance(zip, str) else None,
                 county=county if isinstance(county, str) else None,
                 state=state if isinstance(state, str) else None,
+                tract=tract if isinstance(tract, str) else None,
+                block_group=block_group if isinstance(block_group, str) else None,
+                block=block if isinstance(block, str) else None,
                 auto_geo=all_omitted,
             )
-            z_in = _resolve_pd_geo_input(self._obj, col_names, res_zip if isinstance(zip, str) or zip is None else zip)
-            c_in = _resolve_pd_geo_input(self._obj, col_names, res_county if isinstance(county, str) or county is None else county)
-            s_in = _resolve_pd_geo_input(self._obj, col_names, res_state if isinstance(state, str) or state is None else state)
-            if z_in is None and c_in is None and s_in is None:
+            geo_args = {
+                "zip": _resolve_pd_col_or_val(self._obj, det_zip, zip),
+                "county": _resolve_pd_col_or_val(self._obj, det_county, county),
+                "state": _resolve_pd_col_or_val(self._obj, det_state, state),
+                "tract": _resolve_pd_col_or_val(self._obj, det_tract, tract),
+                "block_group": _resolve_pd_col_or_val(self._obj, det_bg, block_group),
+                "block": _resolve_pd_col_or_val(self._obj, det_block, block),
+            }
+            if all(v is None for v in geo_args.values()):
                 raise ValueError(
                     "Could not auto-detect geographic column(s) from your dataset.\n"
                     f"Available columns: {col_names}"
                 )
-            # Ensure at least one Series provides index when scalar literals were passed
-            if not any(is_pandas_series(x) for x in (z_in, c_in, s_in)):
-                n = len(self._obj)
-                if z_in is not None:
-                    z_in = pd.Series([_scalar_geo_to_opt_str(z_in)] * n, index=self._obj.index)
-                elif c_in is not None:
-                    c_in = pd.Series([_scalar_geo_to_opt_str(c_in)] * n, index=self._obj.index)
-                else:
-                    s_in = pd.Series([_scalar_geo_to_opt_str(s_in)] * n, index=self._obj.index)
-            geo_df = lookup_geo_pandas(zip=z_in, county=c_in, state=s_in)
+            _broadcast_first_scalar_for_df(self._obj, geo_args)
+            geo_df = lookup_geo_pandas(**geo_args, auto_fetch=auto_fetch)
             df_out = self._obj.copy()
             for col in geo_df.columns:
                 df_out[f"{prefix}{col}"] = geo_df[col]
@@ -600,12 +710,20 @@ def register_pandas_accessors() -> bool:
             zip: str | int | float | None = None,
             county: str | int | float | None = None,
             state: str | int | float | None = None,
+            tract: str | int | float | None = None,
+            block_group: str | int | float | None = None,
+            block: str | int | float | None = None,
+            age: str | int | float | None = None,
+            sex: str | int | float | None = None,
+            party: str | int | float | None = None,
             auto_geo: bool = False,
             prefix: str = "",
             threshold: float | None = None,
             prior: Any = None,
             smoothing: float | None = None,
             include_geo_level: bool = False,
+            party_priors: Any = None,
+            auto_fetch: bool = False,
         ) -> pd.DataFrame:
             return self.predict(
                 first=first,
@@ -614,6 +732,12 @@ def register_pandas_accessors() -> bool:
                 zip=zip,
                 county=county,
                 state=state,
+                tract=tract,
+                block_group=block_group,
+                block=block,
+                age=age,
+                sex=sex,
+                party=party,
                 auto_geo=auto_geo,
                 tasks=("race",),
                 prefix=prefix,
@@ -621,6 +745,8 @@ def register_pandas_accessors() -> bool:
                 prior=prior,
                 smoothing=smoothing,
                 include_geo_level=include_geo_level,
+                party_priors=party_priors,
+                auto_fetch=auto_fetch,
             )
 
         def predict(
@@ -632,6 +758,12 @@ def register_pandas_accessors() -> bool:
             zip: str | int | float | None = None,
             county: str | int | float | None = None,
             state: str | int | float | None = None,
+            tract: str | int | float | None = None,
+            block_group: str | int | float | None = None,
+            block: str | int | float | None = None,
+            age: str | int | float | None = None,
+            sex: str | int | float | None = None,
+            party: str | int | float | None = None,
             auto_geo: bool = False,
             tasks: tuple[str, ...] = ("gender", "race"),
             prefix: str = "",
@@ -640,6 +772,8 @@ def register_pandas_accessors() -> bool:
             prior: Any = None,
             smoothing: float | None = None,
             include_geo_level: bool = False,
+            party_priors: Any = None,
+            auto_fetch: bool = False,
         ) -> pd.DataFrame:
             col_names = [str(c) for c in self._obj.columns]
             norm_tasks = tuple(t.lower() for t in tasks)
@@ -651,27 +785,34 @@ def register_pandas_accessors() -> bool:
             if bad:
                 raise ValueError(f"Unknown task(s): {bad}. Choose from 'gender', 'race'.")
 
-            det_zip, det_county, det_state = resolve_geo_columns(
+            det_zip, det_county, det_state, det_tract, det_bg, det_block = resolve_geo_columns(
                 col_names,
                 zip=zip if isinstance(zip, str) else None,
                 county=county if isinstance(county, str) else None,
                 state=state if isinstance(state, str) else None,
+                tract=tract if isinstance(tract, str) else None,
+                block_group=block_group if isinstance(block_group, str) else None,
+                block=block if isinstance(block, str) else None,
                 auto_geo=auto_geo,
             )
-            z_arg = _resolve_pd_geo_input(
-                self._obj, col_names, det_zip if isinstance(zip, str) or zip is None else zip
-            )
-            c_arg = _resolve_pd_geo_input(
-                self._obj,
+            det_age, det_sex, det_party = resolve_covariate_columns(
                 col_names,
-                det_county if isinstance(county, str) or county is None else county,
+                age=age if isinstance(age, str) else None,
+                sex=sex if isinstance(sex, str) else None,
+                party=party if isinstance(party, str) else None,
             )
-            s_arg = _resolve_pd_geo_input(
-                self._obj,
-                col_names,
-                det_state if isinstance(state, str) or state is None else state,
-            )
-            has_geo = any(x is not None for x in (z_arg, c_arg, s_arg))
+            geo_cov_args = {
+                "zip": _resolve_pd_col_or_val(self._obj, det_zip, zip),
+                "county": _resolve_pd_col_or_val(self._obj, det_county, county),
+                "state": _resolve_pd_col_or_val(self._obj, det_state, state),
+                "tract": _resolve_pd_col_or_val(self._obj, det_tract, tract),
+                "block_group": _resolve_pd_col_or_val(self._obj, det_bg, block_group),
+                "block": _resolve_pd_col_or_val(self._obj, det_block, block),
+                "age": _resolve_pd_col_or_val(self._obj, det_age, age),
+                "sex": _resolve_pd_col_or_val(self._obj, det_sex, sex),
+                "party": _resolve_pd_col_or_val(self._obj, det_party, party),
+            }
+            has_geo_or_cov = any(v is not None for v in geo_cov_args.values())
 
             if (
                 first is None
@@ -679,7 +820,7 @@ def register_pandas_accessors() -> bool:
                 and full_name is None
                 and not want_g
                 and want_r
-                and has_geo
+                and has_geo_or_cov
             ):
                 try:
                     res_first, res_last, res_full = resolve_name_columns(
@@ -709,12 +850,12 @@ def register_pandas_accessors() -> bool:
                     full_name=self._obj[res_full] if res_full is not None else None,
                     gender_threshold=gender_threshold,
                     race_threshold=race_threshold,
-                    zip=z_arg,
-                    county=c_arg,
-                    state=s_arg,
+                    **geo_cov_args,
                     prior=prior,
                     smoothing=smoothing,
                     include_geo_level=include_geo_level,
+                    party_priors=party_priors,
+                    auto_fetch=auto_fetch,
                 )
             elif want_g:
                 preds = predict_gender_pandas(
@@ -724,31 +865,19 @@ def register_pandas_accessors() -> bool:
                     threshold=gender_threshold,
                 ).rename(columns={"confidence": "gender_confidence"})
             else:
-                # If geo-only with scalar literals only, wrap one geo arg as Series for index/length
-                if (
-                    res_first is None
-                    and res_last is None
-                    and res_full is None
-                    and not any(is_pandas_series(x) for x in (z_arg, c_arg, s_arg))
-                ):
-                    n = len(self._obj)
-                    if z_arg is not None:
-                        z_arg = pd.Series([_scalar_geo_to_opt_str(z_arg)] * n, index=self._obj.index)
-                    elif c_arg is not None:
-                        c_arg = pd.Series([_scalar_geo_to_opt_str(c_arg)] * n, index=self._obj.index)
-                    elif s_arg is not None:
-                        s_arg = pd.Series([_scalar_geo_to_opt_str(s_arg)] * n, index=self._obj.index)
+                if res_first is None and res_last is None and res_full is None:
+                    _broadcast_first_scalar_for_df(self._obj, geo_cov_args)
                 preds = predict_race_pandas(
                     first=self._obj[res_first] if res_first is not None else None,
                     last=self._obj[res_last] if res_last is not None else None,
                     full_name=self._obj[res_full] if res_full is not None else None,
                     threshold=race_threshold,
-                    zip=z_arg,
-                    county=c_arg,
-                    state=s_arg,
+                    **geo_cov_args,
                     prior=prior,
                     smoothing=smoothing,
                     include_geo_level=include_geo_level,
+                    party_priors=party_priors,
+                    auto_fetch=auto_fetch,
                 ).rename(columns={"confidence": "race_confidence"})
 
             for col in preds.columns:
