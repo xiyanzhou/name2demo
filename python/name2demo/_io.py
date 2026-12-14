@@ -1,0 +1,278 @@
+"""Beginner-friendly file I/O and column auto-detection for social-science workflows."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+FIRST_COLUMN_CANDIDATES = (
+    "first_name",
+    "firstname",
+    "fname",
+    "first",
+    "given_name",
+    "givenname",
+    "forename",
+    "first_nm",
+)
+
+LAST_COLUMN_CANDIDATES = (
+    "last_name",
+    "lastname",
+    "lname",
+    "last",
+    "surname",
+    "family_name",
+    "familyname",
+    "last_nm",
+)
+
+FULL_COLUMN_CANDIDATES = (
+    "full_name",
+    "fullname",
+    "name",
+    "author_name",
+    "author",
+    "person_name",
+    "respondent_name",
+    "candidate_name",
+    "student_name",
+)
+
+
+def _match_candidate(columns: Sequence[str], candidates: Sequence[str]) -> str | None:
+    norm_map = {
+        c.strip().lower().replace("_", "").replace(" ", "").replace("-", ""): c
+        for c in columns
+    }
+    for cand in candidates:
+        key = cand.replace("_", "")
+        if key in norm_map:
+            return norm_map[key]
+    return None
+
+
+def resolve_name_columns(
+    columns: Sequence[str],
+    *,
+    first: str | None = None,
+    last: str | None = None,
+    full_name: str | None = None,
+    tasks: Sequence[str] = ("gender", "race"),
+) -> tuple[str | None, str | None, str | None]:
+    """Validate explicit name columns or auto-detect common social-science column names."""
+    col_set = set(columns)
+
+    for arg_name, col in (("first", first), ("last", last), ("full_name", full_name)):
+        if col is not None and col not in col_set:
+            raise ValueError(
+                f"Column {col!r} specified for `{arg_name}` was not found. "
+                f"Available columns: {list(columns)}"
+            )
+
+    if full_name is not None and (first is not None or last is not None):
+        raise ValueError("Specify either `full_name` OR `first`/`last`, not both.")
+
+    if full_name is not None or first is not None or last is not None:
+        return first, last, full_name
+
+    # Auto-detect columns
+    det_first = _match_candidate(columns, FIRST_COLUMN_CANDIDATES)
+    det_last = _match_candidate(columns, LAST_COLUMN_CANDIDATES)
+    det_full = _match_candidate(columns, FULL_COLUMN_CANDIDATES)
+
+    if det_first is not None and det_last is not None:
+        return det_first, det_last, None
+    if det_full is not None:
+        return None, None, det_full
+
+    norm_tasks = {t.lower() for t in tasks}
+    if norm_tasks == {"gender"} and det_first is not None:
+        return det_first, None, None
+    if norm_tasks == {"race"} and det_last is not None:
+        return None, det_last, None
+    if det_first is not None:
+        return det_first, None, None
+    if det_last is not None:
+        return None, det_last, None
+
+    raise ValueError(
+        "Could not auto-detect name column(s) from your dataset.\n"
+        f"Available columns: {list(columns)}\n"
+        "Please pass `first=...`, `last=...`, or `full_name=...` explicitly, e.g.:\n"
+        "  name2demo.predict_file('data.csv', first='fname', last='lname', output='out.csv')"
+    )
+
+
+def _pl_to_pandas(df: pl.DataFrame) -> Any:
+    import pandas as pd
+
+    try:
+        return df.to_pandas()
+    except ModuleNotFoundError:
+        return pd.DataFrame(df.to_dict(as_series=False))
+
+
+def _pandas_to_pl(pdf: Any) -> pl.DataFrame:
+    try:
+        return pl.from_pandas(pdf)
+    except ModuleNotFoundError:
+        return pl.DataFrame({str(c): pdf[c].tolist() for c in pdf.columns})
+
+
+def _read_table(
+    path: Path,
+    *,
+    separator: str | None = None,
+    sheet_name: str | int | None = None,
+) -> pl.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(f"Input file not found: {path}")
+
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        return pl.read_csv(path, separator=separator or ",", infer_schema_length=10_000)
+    if suffix == ".tsv":
+        return pl.read_csv(path, separator=separator or "\t", infer_schema_length=10_000)
+    if suffix == ".parquet":
+        return pl.read_parquet(path)
+    if suffix in (".ndjson", ".jsonl"):
+        return pl.read_ndjson(path)
+    if suffix in (".xlsx", ".xls"):
+        try:
+            kwargs: dict[str, Any] = {}
+            if sheet_name is not None:
+                kwargs["sheet_name"] = sheet_name
+            return pl.read_excel(path, **kwargs)
+        except Exception:
+            try:
+                import pandas as pd  # noqa: F401
+                import openpyxl  # noqa: F401
+            except ImportError as exc:
+                raise ImportError(
+                    "Reading Excel (.xlsx/.xls) files requires `openpyxl` (and optionally `pandas`).\n"
+                    "Install with: pip install 'name2demo[excel]'  (or: pip install openpyxl)"
+                ) from exc
+            import pandas as pd
+
+            pdf = pd.read_excel(path, sheet_name=0 if sheet_name is None else sheet_name)
+            return _pandas_to_pl(pdf)
+    if suffix == ".dta":
+        try:
+            import pandas as pd
+        except ImportError as exc:
+            raise ImportError(
+                "Reading Stata (.dta) files requires `pandas`.\n"
+                "Install with: pip install 'name2demo[stata]'  (or: pip install pandas)"
+            ) from exc
+        pdf = pd.read_stata(path)
+        return _pandas_to_pl(pdf)
+
+    raise ValueError(
+        f"Unsupported file extension {suffix!r} for {path.name!r}. "
+        "Supported formats: .csv, .tsv, .parquet, .ndjson/.jsonl, .xlsx/.xls, .dta"
+    )
+
+
+def _write_table(df: pl.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        df.write_csv(path)
+        return
+    if suffix == ".tsv":
+        df.write_csv(path, separator="\t")
+        return
+    if suffix == ".parquet":
+        df.write_parquet(path)
+        return
+    if suffix in (".ndjson", ".jsonl"):
+        df.write_ndjson(path)
+        return
+    if suffix == ".xlsx":
+        try:
+            import openpyxl  # noqa: F401
+            import pandas as pd
+        except ImportError as exc:
+            raise ImportError(
+                "Writing Excel (.xlsx) files requires `openpyxl` and `pandas`.\n"
+                "Install with: pip install 'name2demo[all]'"
+            ) from exc
+        _pl_to_pandas(df).to_excel(path, index=False)
+        return
+    if suffix == ".dta":
+        try:
+            import pandas as pd  # noqa: F401
+        except ImportError as exc:
+            raise ImportError(
+                "Writing Stata (.dta) files requires `pandas`.\n"
+                "Install with: pip install 'name2demo[stata]'"
+            ) from exc
+        _pl_to_pandas(df).to_stata(path, write_index=False, version=118)
+        return
+
+    raise ValueError(
+        f"Unsupported output extension {suffix!r} for {path.name!r}. "
+        "Supported formats: .csv, .tsv, .parquet, .ndjson/.jsonl, .xlsx, .dta"
+    )
+
+
+def predict_file(
+    input_path: str | Path,
+    output: str | Path | None = None,
+    *,
+    first: str | None = None,
+    last: str | None = None,
+    full_name: str | None = None,
+    tasks: Sequence[str] = ("gender", "race"),
+    prefix: str = "",
+    gender_threshold: float | None = None,
+    race_threshold: float | None = None,
+    separator: str | None = None,
+    sheet_name: str | int | None = None,
+    return_pandas: bool = False,
+) -> Any:
+    """Run demographic inference directly on a CSV, TSV, Parquet, NDJSON, Excel, or Stata file.
+
+    Best practice for social-science research: prefer the calibrated probability columns
+    (`prob_female`, `prob_white`, `prob_black`, `prob_hispanic`, `prob_api`, `prob_other`)
+    as weights or continuous covariates in regressions/aggregations rather than hard argmax labels.
+    """
+    in_path = Path(input_path)
+    df = _read_table(in_path, separator=separator, sheet_name=sheet_name)
+
+    # Ensure selected name columns are String-typed even if a file had all-null columns.
+    res_first, res_last, res_full = resolve_name_columns(
+        df.columns,
+        first=first,
+        last=last,
+        full_name=full_name,
+        tasks=tasks,
+    )
+    cast_exprs = [
+        pl.col(c).cast(pl.String)
+        for c in (res_first, res_last, res_full)
+        if c is not None and df.schema[c] != pl.String
+    ]
+    if cast_exprs:
+        df = df.with_columns(cast_exprs)
+
+    result = df.name2demo.predict(
+        first=res_first,
+        last=res_last,
+        full_name=res_full,
+        tasks=tuple(tasks),
+        prefix=prefix,
+        gender_threshold=gender_threshold,
+        race_threshold=race_threshold,
+    )
+
+    if output is not None:
+        _write_table(result, Path(output))
+
+    if return_pandas:
+        return _pl_to_pandas(result)
+    return result

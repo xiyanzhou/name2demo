@@ -1,0 +1,93 @@
+[build-system]
+requires = ["maturin>=1.10,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "name2demo"
+version = "0.1.0"
+description = "Blazing-fast Rust + Polars/Pandas demographic (gender & US race/ethnicity) inference from personal names"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Xiyan Zhou" },
+]
+keywords = [
+    "demographics",
+    "names",
+    "gender",
+    "race",
+    "ethnicity",
+    "polars",
+    "pandas",
+    "rust",
+    "onnx",
+    "social-science",
+    "nlp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Text Processing :: Linguistic",
+    "Typing :: Typed",
+]
+dependencies = [
+    "polars>=1.30.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/xiyanzhou/name2demo"
+Repository = "https://github.com/xiyanzhou/name2demo"
+Issues = "https://github.com/xiyanzhou/name2demo/issues"
+Documentation = "https://github.com/xiyanzhou/name2demo#readme"
+
+[project.optional-dependencies]
+pandas = ["pandas>=2.0"]
+excel = ["openpyxl>=3.1"]
+stata = ["pandas>=2.0"]
+all = ["pandas>=2.0", "openpyxl>=3.1"]
+
+[project.scripts]
+name2demo = "name2demo.cli:main"
+
+[dependency-groups]
+dev = [
+    "maturin>=1.10,<2.0",
+    "pandas>=2.0",
+    "openpyxl>=3.1",
+    "pytest>=8.0",
+]
+
+[tool.maturin]
+python-source = "python"
+module-name = "name2demo._name2demo"
+features = ["extension-module"]
+strip = true
+include = [
+    { path = "LICENSE", format = "sdist" },
+    { path = "README.md", format = "sdist" },
+    { path = "assets/name2demo.onnx", format = "sdist" },
+    { path = "assets/tokenizer.json", format = "sdist" },
+    { path = "assets/model_metadata.json", format = "sdist" },
+]
+exclude = [
+    "training/artifacts/**",
+    "training/smoke_*",
+    "dist/**",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

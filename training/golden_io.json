@@ -1,0 +1,1278 @@
+{
+  "model_version": "name2demo-v1",
+  "shipped_variant": "fp16_weights",
+  "onnx_file": "name2demo.onnx",
+  "onnx_sha256": "9433c9441f86dd280ac486865b4fa88e5226c7628cf375f6fb50bd1dae06c42a",
+  "input_names": [
+    "input_ids",
+    "segment_ids",
+    "attention_mask"
+  ],
+  "output_names": [
+    "gender_probs",
+    "race_probs"
+  ],
+  "gender_labels": [
+    "female",
+    "male"
+  ],
+  "race_labels": [
+    "white",
+    "black",
+    "hispanic",
+    "api",
+    "other"
+  ],
+  "cases": [
+    {
+      "tag": "joint_b10_white_m",
+      "raw_first": "John",
+      "raw_last": "Smith",
+      "first_norm": "john",
+      "last_norm": "smith",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        498,
+        2,
+        969,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        0,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.0010371,
+          0.9989629
+        ],
+        "race_probs": [
+          0.8463266,
+          0.0925207,
+          0.0179266,
+          0.0116973,
+          0.0315287
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.0010357,
+          0.9989643
+        ],
+        "race_probs": [
+          0.8463796,
+          0.092466,
+          0.0179264,
+          0.0117065,
+          0.0315217
+        ]
+      }
+    },
+    {
+      "tag": "joint_b10_hispanic_f",
+      "raw_first": "María",
+      "raw_last": "García",
+      "first_norm": "maria",
+      "last_norm": "garcia",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        582,
+        2,
+        425,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        0,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.9986786,
+          0.0013213
+        ],
+        "race_probs": [
+          0.0094124,
+          0.0004781,
+          0.9739974,
+          0.0032814,
+          0.0128307
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.9986797,
+          0.0013203
+        ],
+        "race_probs": [
+          0.0094109,
+          0.0004779,
+          0.974002,
+          0.0032816,
+          0.0128276
+        ]
+      }
+    },
+    {
+      "tag": "joint_b10_hispanic_m",
+      "raw_first": "José",
+      "raw_last": "Nuñez",
+      "first_norm": "jose",
+      "last_norm": "nunez",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        1074,
+        2,
+        3354,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        0,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.0405715,
+          0.9594285
+        ],
+        "race_probs": [
+          0.0180417,
+          0.0031803,
+          0.9630661,
+          0.003832,
+          0.01188
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.0405287,
+          0.9594713
+        ],
+        "race_probs": [
+          0.0180406,
+          0.0031789,
+          0.9630717,
+          0.0038322,
+          0.0118765
+        ]
+      }
+    },
+    {
+      "tag": "joint_b10_api",
+      "raw_first": "Wei",
+      "raw_last": "Chen",
+      "first_norm": "wei",
+      "last_norm": "chen",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        410,
+        2,
+        1182,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        0,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.3944744,
+          0.6055256
+        ],
+        "race_probs": [
+          0.0004579,
+          0.0002029,
+          0.0014148,
+          0.9139594,
+          0.0839651
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.3944438,
+          0.6055562
+        ],
+        "race_probs": [
+          0.0004577,
+          0.0002028,
+          0.001415,
+          0.913982,
+          0.0839425
+        ]
+      }
+    },
+    {
+      "tag": "joint_b16_black_m",
+      "raw_first": "DeAndre",
+      "raw_last": "Washington",
+      "first_norm": "deandre",
+      "last_norm": "washington",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        38,
+        662,
+        2,
+        2742,
+        553,
+        3,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        0,
+        2,
+        2,
+        0,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.0172427,
+          0.9827573
+        ],
+        "race_probs": [
+          0.001487,
+          0.9389942,
+          0.0192918,
+          0.0003314,
+          0.0398957
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.0172192,
+          0.9827808
+        ],
+        "race_probs": [
+          0.0014871,
+          0.9389935,
+          0.0192878,
+          0.0003314,
+          0.0399002
+        ]
+      }
+    },
+    {
+      "tag": "joint_b16_black_f",
+      "raw_first": "Aaliyah",
+      "raw_last": "Brooks",
+      "first_norm": "aaliyah",
+      "last_norm": "brooks",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        9,
+        9,
+        1323,
+        2,
+        629,
+        27,
+        3,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        1,
+        0,
+        2,
+        2,
+        0,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.998116,
+          0.001884
+        ],
+        "race_probs": [
+          0.0636747,
+          0.6923095,
+          0.0669682,
+          0.0031341,
+          0.1739136
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.998117,
+          0.001883
+        ],
+        "race_probs": [
+          0.0636706,
+          0.6922904,
+          0.0669787,
+          0.0031334,
+          0.173927
+        ]
+      }
+    },
+    {
+      "tag": "joint_b16_api_f",
+      "raw_first": "Priya",
+      "raw_last": "Subramanian",
+      "first_norm": "priya",
+      "last_norm": "subramanian",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        416,
+        67,
+        2,
+        3753,
+        509,
+        3,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        0,
+        2,
+        2,
+        0,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.994837,
+          0.0051629
+        ],
+        "race_probs": [
+          0.0009756,
+          0.0002165,
+          0.0008736,
+          0.9068236,
+          0.0911106
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.9948429,
+          0.0051571
+        ],
+        "race_probs": [
+          0.0009748,
+          0.0002163,
+          0.0008742,
+          0.9068202,
+          0.0911144
+        ]
+      }
+    },
+    {
+      "tag": "joint_b10_cross_cultural_it",
+      "raw_first": "Andrea",
+      "raw_last": "Rossi",
+      "first_norm": "andrea",
+      "last_norm": "rossi",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        1431,
+        2,
+        2730,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        0,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.9976329,
+          0.0023671
+        ],
+        "race_probs": [
+          0.7794385,
+          0.0072847,
+          0.1780493,
+          0.005935,
+          0.0292924
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.9976354,
+          0.0023647
+        ],
+        "race_probs": [
+          0.7794294,
+          0.0072807,
+          0.1780644,
+          0.0059353,
+          0.0292902
+        ]
+      }
+    },
+    {
+      "tag": "joint_b10_cross_cultural_us",
+      "raw_first": "Andrea",
+      "raw_last": "Smith",
+      "first_norm": "andrea",
+      "last_norm": "smith",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        1431,
+        2,
+        969,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        0,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.9944236,
+          0.0055764
+        ],
+        "race_probs": [
+          0.6660987,
+          0.2005076,
+          0.0810443,
+          0.00928,
+          0.0430695
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.9944302,
+          0.0055697
+        ],
+        "race_probs": [
+          0.6661678,
+          0.2004135,
+          0.0810635,
+          0.0092869,
+          0.0430682
+        ]
+      }
+    },
+    {
+      "tag": "joint_b10_cross_cultural_in",
+      "raw_first": "Nikita",
+      "raw_last": "Patel",
+      "first_norm": "nikita",
+      "last_norm": "patel",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        3865,
+        9,
+        2,
+        817,
+        54,
+        3,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        0,
+        2,
+        2,
+        0,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.9345595,
+          0.0654406
+        ],
+        "race_probs": [
+          0.004501,
+          0.0033625,
+          0.001996,
+          0.8029577,
+          0.1871828
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.934579,
+          0.0654211
+        ],
+        "race_probs": [
+          0.0044997,
+          0.0033614,
+          0.0019965,
+          0.802956,
+          0.1871863
+        ]
+      }
+    },
+    {
+      "tag": "joint_b10_cross_cultural_ru",
+      "raw_first": "Nikita",
+      "raw_last": "Petrov",
+      "first_norm": "nikita",
+      "last_norm": "petrov",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        3865,
+        9,
+        2,
+        1355,
+        30,
+        3,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        0,
+        2,
+        2,
+        0,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.9049386,
+          0.0950614
+        ],
+        "race_probs": [
+          0.7295039,
+          0.0333437,
+          0.0234775,
+          0.106252,
+          0.1074228
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.9049622,
+          0.0950378
+        ],
+        "race_probs": [
+          0.7294789,
+          0.0333356,
+          0.0234755,
+          0.1063048,
+          0.1074052
+        ]
+      }
+    },
+    {
+      "tag": "joint_b16_compound",
+      "raw_first": "Dr. María Elena",
+      "raw_last": "De La Cruz Jr.",
+      "first_norm": "maria elena",
+      "last_norm": "de la cruz",
+      "bucket_len": 16,
+      "input_ids": [
+        1,
+        582,
+        6,
+        13,
+        512,
+        2,
+        38,
+        6,
+        36,
+        6,
+        657,
+        3,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        1,
+        1,
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.9993025,
+          0.0006975
+        ],
+        "race_probs": [
+          0.0065261,
+          0.0005686,
+          0.82867,
+          0.1215195,
+          0.0427159
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.9993033,
+          0.0006967
+        ],
+        "race_probs": [
+          0.006524,
+          0.0005684,
+          0.8286763,
+          0.1215294,
+          0.0427018
+        ]
+      }
+    },
+    {
+      "tag": "joint_b16_punct",
+      "raw_first": "Jean-Luc",
+      "raw_last": "O'Connor",
+      "first_norm": "jean-luc",
+      "last_norm": "o'connor",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        387,
+        7,
+        1371,
+        2,
+        23,
+        8,
+        211,
+        295,
+        3
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        1,
+        0,
+        2,
+        2,
+        2,
+        2,
+        0
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.0172738,
+          0.9827262
+        ],
+        "race_probs": [
+          0.7067964,
+          0.0416056,
+          0.137958,
+          0.0514498,
+          0.0621901
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.0172546,
+          0.9827455
+        ],
+        "race_probs": [
+          0.7067192,
+          0.0416221,
+          0.1379759,
+          0.0514752,
+          0.0622076
+        ]
+      }
+    },
+    {
+      "tag": "first_only_b10",
+      "raw_first": "Ada",
+      "raw_last": null,
+      "first_norm": "ada",
+      "last_norm": "",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        9,
+        40,
+        2,
+        4,
+        3,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        0,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.9360272,
+          0.0639729
+        ],
+        "race_probs": [
+          0.4343157,
+          0.0974563,
+          0.3545487,
+          0.0594654,
+          0.054214
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.9360733,
+          0.0639267
+        ],
+        "race_probs": [
+          0.4341618,
+          0.0974153,
+          0.3547309,
+          0.0594822,
+          0.0542097
+        ]
+      }
+    },
+    {
+      "tag": "first_only_unisex_b10",
+      "raw_first": "Taylor",
+      "raw_last": null,
+      "first_norm": "taylor",
+      "last_norm": "",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        28,
+        1654,
+        2,
+        4,
+        3,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        0,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.7579164,
+          0.2420836
+        ],
+        "race_probs": [
+          0.7888055,
+          0.0794803,
+          0.0596567,
+          0.0147175,
+          0.0573401
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.7579537,
+          0.2420463
+        ],
+        "race_probs": [
+          0.7888304,
+          0.079454,
+          0.0596605,
+          0.0147181,
+          0.0573369
+        ]
+      }
+    },
+    {
+      "tag": "last_only_b10",
+      "raw_first": null,
+      "raw_last": "Nguyen",
+      "first_norm": "",
+      "last_norm": "nguyen",
+      "bucket_len": 10,
+      "input_ids": [
+        1,
+        4,
+        2,
+        3894,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        0,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.4941878,
+          0.5058122
+        ],
+        "race_probs": [
+          0.01158,
+          0.0011577,
+          0.0072334,
+          0.9196426,
+          0.0603863
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.4941893,
+          0.5058106
+        ],
+        "race_probs": [
+          0.0115777,
+          0.0011574,
+          0.0072354,
+          0.9196519,
+          0.0603777
+        ]
+      }
+    },
+    {
+      "tag": "joint_b24_long",
+      "raw_first": "Bartholomew-Alexander",
+      "raw_last": "Montgomery-Fitzwilliam",
+      "first_norm": "bartholomew-alexander",
+      "last_norm": "montgomery-fitzwilliam",
+      "bucket_len": 24,
+      "input_ids": [
+        1,
+        1922,
+        23,
+        72,
+        77,
+        31,
+        7,
+        9,
+        3886,
+        2,
+        545,
+        99,
+        1729,
+        7,
+        1629,
+        1071,
+        198,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "segment_ids": [
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        0,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "attention_mask": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "pytorch_fp32": {
+        "gender_probs": [
+          0.0097515,
+          0.9902485
+        ],
+        "race_probs": [
+          0.398542,
+          0.1732578,
+          0.3207175,
+          0.0255445,
+          0.0819382
+        ]
+      },
+      "onnx_shipped": {
+        "gender_probs": [
+          0.0097352,
+          0.9902648
+        ],
+        "race_probs": [
+          0.3984425,
+          0.1731152,
+          0.3209363,
+          0.0255583,
+          0.0819476
+        ]
+      }
+    }
+  ]
+}

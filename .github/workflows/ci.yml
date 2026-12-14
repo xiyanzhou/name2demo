@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust & Python Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create virtual environment and install dev dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install \
+            "maturin>=1.10,<2.0" \
+            "polars>=1.30.0" \
+            "pandas>=2.0" \
+            "openpyxl>=3.1" \
+            "pytest>=8.0"
+
+      - name: Run Rust unit & golden parity tests (cargo test --lib)
+        shell: bash
+        run: |
+          PYO3_PYTHON="$(realpath .venv/bin/python)"
+          PY_LIBDIR="$("$PYO3_PYTHON" -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")"
+          PYO3_PYTHON="$PYO3_PYTHON" \
+            LD_LIBRARY_PATH="${PY_LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            RUSTFLAGS="-L ${PY_LIBDIR}" \
+            cargo test --release --lib
+
+      - name: Build and install extension with maturin
+        shell: bash
+        run: |
+          VIRTUAL_ENV="$(pwd)/.venv" .venv/bin/maturin develop --release
+
+      - name: Run Python test suite (pytest)
+        run: .venv/bin/pytest -v
+
+      - name: Run training harness verification
+        run: .venv/bin/python training/test_harness.py
+
+      - name: Smoke test CLI & sdist packaging
+        run: |
+          .venv/bin/name2demo --version
+          .venv/bin/name2demo "Dr. María Elena De La Cruz Jr."
+          .venv/bin/maturin sdist --out /tmp/name2demo_sdist_check

@@ -1,0 +1,223 @@
+{
+  "model_version": "name2demo-v1",
+  "architecture": "NameTransformer",
+  "config": {
+    "model_version": "name2demo-v1",
+    "preset": "v1",
+    "vocab_size": 4096,
+    "num_segments": 4,
+    "max_seq_len": 24,
+    "d_model": 192,
+    "n_layers": 6,
+    "n_heads": 6,
+    "d_ff": 512,
+    "head_hidden": 96,
+    "num_gender_classes": 2,
+    "num_race_classes": 5,
+    "rope_theta": 1000.0,
+    "rms_eps": 1e-06,
+    "layerscale_init": 0.1,
+    "dropout": 0.1
+  },
+  "param_info": {
+    "trainable_params": 3632359,
+    "buffer_elements": 770,
+    "total_params": 3632361
+  },
+  "tokenizer_vocab_size": 4096,
+  "shipped_variant": "fp16_weights",
+  "shipped_onnx_bytes": 7386806,
+  "shipped_onnx_mb": 7.0446,
+  "shipped_onnx_sha256": "9433c9441f86dd280ac486865b4fa88e5226c7628cf375f6fb50bd1dae06c42a",
+  "temperatures": {
+    "gender": 1.026458296446883,
+    "race": 1.037264138972021
+  },
+  "input_contract": {
+    "input_ids": {
+      "dtype": "int64",
+      "shape": [
+        "batch",
+        "seq_len"
+      ]
+    },
+    "segment_ids": {
+      "dtype": "int64",
+      "shape": [
+        "batch",
+        "seq_len"
+      ]
+    },
+    "attention_mask": {
+      "dtype": "float32",
+      "shape": [
+        "batch",
+        "seq_len"
+      ]
+    },
+    "length_buckets": [
+      10,
+      16,
+      24
+    ],
+    "max_seq_len": 24
+  },
+  "output_contract": {
+    "gender_probs": {
+      "dtype": "float32",
+      "shape": [
+        "batch",
+        2
+      ],
+      "labels": [
+        "female",
+        "male"
+      ]
+    },
+    "race_probs": {
+      "dtype": "float32",
+      "shape": [
+        "batch",
+        5
+      ],
+      "labels": [
+        "white",
+        "black",
+        "hispanic",
+        "api",
+        "other"
+      ]
+    }
+  },
+  "variants": {
+    "fp32": {
+      "path": "/content/name2demo/artifacts/name2demo_fp32.onnx",
+      "audit": {
+        "opset_imports": {
+          "ai.onnx": 17
+        },
+        "op_counts": {
+          "Add": 62,
+          "Concat": 42,
+          "Constant": 269,
+          "Div": 26,
+          "Gather": 28,
+          "MatMul": 63,
+          "Mul": 136,
+          "ReduceMean": 26,
+          "Reshape": 28,
+          "Shape": 23,
+          "Sigmoid": 8,
+          "Slice": 26,
+          "Softmax": 9,
+          "Sqrt": 26,
+          "Sub": 13,
+          "Transpose": 33,
+          "Unsqueeze": 64
+        },
+        "custom_domain_ops": [],
+        "disallowed_ops": [],
+        "quant_ops": [],
+        "unknown_ops": [],
+        "ort_compatible": true,
+        "tract_friendly": true
+      },
+      "parity": {
+        "onnx_path": "/content/name2demo/artifacts/name2demo_fp32.onnx",
+        "file_size_bytes": 14644918,
+        "file_size_mb": 13.9665,
+        "atol": 1e-05,
+        "num_batches_tested": 4,
+        "total_samples_tested": 15,
+        "all_passed": true,
+        "outputs": {
+          "gender_probs": {
+            "name": "gender_probs",
+            "max_abs_diff": 1.4901161193847656e-07,
+            "mean_abs_diff": 1.8688539663950602e-08,
+            "p99_abs_diff": 1.3604760169982914e-07,
+            "max_prob_diff": 1.4901161193847656e-07,
+            "argmax_agreement": 1.0,
+            "passed": true
+          },
+          "race_probs": {
+            "name": "race_probs",
+            "max_abs_diff": 2.384185791015625e-07,
+            "mean_abs_diff": 3.566616214811802e-08,
+            "p99_abs_diff": 2.0533800125122093e-07,
+            "max_prob_diff": 2.384185791015625e-07,
+            "argmax_agreement": 1.0,
+            "passed": true
+          }
+        },
+        "ort_latency_ms_b1": 2.158,
+        "ort_latency_ms_b64": 53.163
+      }
+    },
+    "fp16_weights": {
+      "path": "/content/name2demo/artifacts/name2demo_fp16_weights.onnx",
+      "audit": {
+        "opset_imports": {
+          "ai.onnx": 17
+        },
+        "op_counts": {
+          "Add": 62,
+          "Cast": 82,
+          "Concat": 42,
+          "Constant": 269,
+          "Div": 26,
+          "Gather": 28,
+          "MatMul": 63,
+          "Mul": 136,
+          "ReduceMean": 26,
+          "Reshape": 28,
+          "Shape": 23,
+          "Sigmoid": 8,
+          "Slice": 26,
+          "Softmax": 9,
+          "Sqrt": 26,
+          "Sub": 13,
+          "Transpose": 33,
+          "Unsqueeze": 64
+        },
+        "custom_domain_ops": [],
+        "disallowed_ops": [],
+        "quant_ops": [],
+        "unknown_ops": [],
+        "ort_compatible": true,
+        "tract_friendly": true
+      },
+      "parity": {
+        "onnx_path": "/content/name2demo/artifacts/name2demo_fp16_weights.onnx",
+        "file_size_bytes": 7386806,
+        "file_size_mb": 7.0446,
+        "atol": 0.0005,
+        "num_batches_tested": 4,
+        "total_samples_tested": 15,
+        "all_passed": true,
+        "outputs": {
+          "gender_probs": {
+            "name": "gender_probs",
+            "max_abs_diff": 4.6230852603912354e-05,
+            "mean_abs_diff": 1.1659533871958653e-05,
+            "p99_abs_diff": 4.620276391506195e-05,
+            "max_prob_diff": 4.6230852603912354e-05,
+            "argmax_agreement": 1.0,
+            "passed": true
+          },
+          "race_probs": {
+            "name": "race_probs",
+            "max_abs_diff": 0.00021886825561523438,
+            "mean_abs_diff": 2.374588705909749e-05,
+            "p99_abs_diff": 0.0001917421817779543,
+            "max_prob_diff": 0.00021886825561523438,
+            "argmax_agreement": 1.0,
+            "passed": true
+          }
+        },
+        "ort_latency_ms_b1": 2.056,
+        "ort_latency_ms_b64": 54.883
+      }
+    }
+  }
+}
