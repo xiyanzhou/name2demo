@@ -505,3 +505,30 @@ Handles real-world messy bibliographic & administrative formats before normaliza
 - Predictions must **never** be treated as verified individual identity, ancestry, or self-reported race/gender.
 - Do **not** use `name2demo` for individual profiling or high-stakes decisions affecting individuals (hiring, credit, housing, policing, healthcare eligibility, or access to services).
 - Always prefer **calibrated probabilities** (`prob_female`, `prob_white`, ..., `prob_other`) over hard labels in downstream statistical estimators, and report uncertainty/sensitivity checks.
+
+## 7. Embedded 2020 Census Geography, Neural-BIFSG Fusion, and Fair-Lending Audit Helpers
+
+### 7.1 Embedded 2020 Census DHC Table P11 (`assets/geo_census2020.bin`)
+
+`training/build_geo_table.py` streams `usgeo2020.dhc` and `us000062020.dhc` via HTTP Range requests from the US Census Bureau 2020 DHC National archive without a Census API key and compiles `assets/geo_census2020.bin` (`N2DGEO01`, `590,240` bytes; `assets/geo_metadata.json`). Table P11 reports voting-age (18+) race and ethnicity counts matching PL 94-171 Table P4:
+
+- Coverage (`geocomp == "00"`): `52` states/DC/PR (`SUMLEV 040`), `3,221` counties (`050`), and `33,615` inhabited 5-digit ZCTAs (`860`, excluding 159 uninhabited ZCTAs), for `36,888` 16-byte records (`<II4H`).
+- Quantization: the first four class proportions (`white`, `black`, `hispanic`, `api`) are quantized to `u16` out of `65535` via largest-remainder rounding, with `other` implied by the residual (`max_u16_quantization_abs_error = 1.1715e-05`).
+- Priors: 50-state + DC 18+ national marginal (`258,343,281` adults) `PI_US_18PLUS = [0.60817751, 0.11715451, 0.16769467, 0.06257293, 0.04440038]`; `name2demo-v1` training prior `PI_MODEL = [0.5784, 0.1205, 0.1873, 0.0613, 0.0525]`.
+- Lookup (`src/geo.rs`): resolves `zip -> county -> state` using O(1) arrays for states and ZCTAs plus binary search for counties. Accepts unpadded integer codes (`2138`), float-encoded strings (`"2138.0"`), ZIP+4 (`"02138-1234"`, `"021381234"`), 5-digit county FIPS, Census GEOIDs (`"0500000US06037"`), 3-digit intra-state county FIPS paired with state (`"063"` + `"NC"`), USPS codes, and full state names.
+
+### 7.2 Exact Bayesian Fusion (`src/bifsg.rs`)
+
+For each class $r \in \{\text{white}, \text{black}, \text{hispanic}, \text{api}, \text{other}\}$, `fuse_race` combines the `name2demo-v1` name posterior with empirical-Bayes smoothed geographic priors:
+
+$$P_{\text{geo}}(r \mid g, \alpha) = \frac{\text{pop}_{18}(g) \cdot P_{\text{raw}}(r \mid g) + \alpha \cdot \pi^{\text{US}, 18+}_r}{\text{pop}_{18}(g) + \alpha}$$
+
+$$\text{unnorm}_r = \pi_r \cdot \frac{P_{\text{model}}(r \mid \text{name})}{\pi^{\text{model}}_r} \cdot \frac{P_{\text{geo}}(r \mid g, \alpha)}{\pi^{\text{US}, 18+}_r}$$
+
+By default, $\alpha = 0.5$ (`DEFAULT_SMOOTHING_ALPHA`), which keeps populous ZCTAs/counties within `1e-4` of raw Census shares while avoiding zero cells (`9,341` ZCTAs and `116` counties have at least one zero-count cell). When geography matches and no custom `prior` is passed, $\pi = \pi^{\text{US}, 18+}$ so $\pi_r / \pi^{\text{US}, 18+}_r$ cancels to $P_{\text{geo}}(r \mid g, \alpha)$. When geography does not match (`GeoLevel::None`) and no custom `prior` is passed, $\pi = \pi^{\text{model}}$, giving exact parity with `name2demo-v1`. If `smoothing=0.0` creates a `0/0` zero-sum posterior, `fuse_race` falls back to $P_{\text{model}}(r \mid \text{name})$ (or $P_{\text{geo}}$ for geo-only rows).
+
+### 7.3 Geography, BIFSG, and Audit APIs
+
+- `geo_info()` and `lookup_geo(zip=None, county=None, state=None)` expose the embedded Census P11 table across scalars, lists, Polars `Expr`/`Series`/`DataFrame`/`LazyFrame`, and pandas `Series`/`DataFrame`.
+- `predict_race`, `predict`, `predict_file`, and the `name2demo` CLI accept `zip`, `county`, `state`, `prior` (`"us_18plus"`, `"us_all"`, 5-element sequence, or dict), `smoothing`, and `include_geo_level`. DataFrame/LazyFrame accessors, `predict_file`, and CLI also accept `auto_geo` (`--auto-geo`) to match common `zip_code`/`county_fips`/`state_abbr` column names.
+- `python/name2demo/audit.py` (re-exported from `name2demo`) provides four Polars-backed estimators with pandas `DataFrame` interop: `estimate_group_shares` (CFPB probability-weighted share, analytic SE, Wald CI, `argmax_share`, and confidence-thresholded comparison), `estimate_disparity` (CFPB weighted outcome mean `mu_r`, joint influence-function sandwich SEs accounting for covariance with `reference`, Wald gap test, and Adverse Impact Ratio `air` with log-ratio CI and `below_four_fifths` for `air < 0.80`), `proxy_diagnostics`, and `calibration_summary`.

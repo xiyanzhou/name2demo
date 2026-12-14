@@ -41,7 +41,7 @@ DEFAULT_PIP_DEPS: tuple[str, ...] = (
 )
 
 
-def resolve_colab_bin(explicit: str | None = None) -> str:
+def resolve_colab_bin(explicit: str | None = None, *, dry_run: bool = False) -> str:
     if explicit:
         return explicit
     found = shutil.which("colab")
@@ -49,6 +49,8 @@ def resolve_colab_bin(explicit: str | None = None) -> str:
         return found
     if Path(DEFAULT_COLAB_BIN).is_file():
         return DEFAULT_COLAB_BIN
+    if dry_run:
+        return "colab"
     raise FileNotFoundError(
         "Could not find `colab` CLI (`google-colab-cli`). Install via `uv tool install google-colab-cli`."
     )
@@ -131,7 +133,7 @@ def run_colab_job(
     colab_bin: str | None = None,
 ) -> Path:
     """Provision Colab GPU VM, run training, download artifacts, and stop VM."""
-    colab = resolve_colab_bin(colab_bin)
+    colab = resolve_colab_bin(colab_bin, dry_run=dry_run)
     if not dry_run:
         local_artifact_dir.mkdir(parents=True, exist_ok=True)
     local_zip = local_artifact_dir / "name2demo_artifacts.zip"

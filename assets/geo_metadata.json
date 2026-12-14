@@ -1,0 +1,228 @@
+{
+  "format": "N2DGEO01",
+  "version": 1,
+  "record_bytes": 16,
+  "header_bytes": 32,
+  "file_bytes": 590240,
+  "zlib_level9_bytes": 447875,
+  "sha256": "7c882f9b0f1a42a49c8e708f4c603bb6aae0268faf422a6c5c5004e254814874",
+  "source": {
+    "agency": "U.S. Census Bureau",
+    "release": "2020 Decennial Census Demographic and Housing Characteristics (DHC)",
+    "table": "P11 (Voting-Age 18+ Hispanic/Latino by Race; exact integer parity with PL 94-171 P4)",
+    "url": "https://www2.census.gov/programs-surveys/decennial/2020/data/demographic-and-housing-characteristics-file/National/us2020.dhc.zip",
+    "members_streamed": [
+      "usgeo2020.dhc",
+      "us000062020.dhc"
+    ],
+    "geocomp_filter": "00"
+  },
+  "taxonomy": [
+    "white",
+    "black",
+    "hispanic",
+    "api",
+    "other"
+  ],
+  "counts": {
+    "states": 52,
+    "counties": 3221,
+    "zctas": 33615,
+    "zctas_uninhabited_excluded": 159,
+    "total_records": 36888,
+    "rows_with_zero_class_cell": {
+      "state": 0,
+      "county": 116,
+      "zip": 9341
+    }
+  },
+  "us_18plus_50states_dc": {
+    "pop_18plus": 258343281,
+    "counts": {
+      "white": 157118573,
+      "black": 30266080,
+      "hispanic": 43322792,
+      "api": 16165296,
+      "other": 11470540
+    },
+    "pi_us_18plus": [
+      0.60817751,
+      0.11715451,
+      0.16769467,
+      0.06257293,
+      0.04440038
+    ]
+  },
+  "model_training_prior_all_ages": {
+    "pi_model": [
+      0.5784,
+      0.1205,
+      0.1873,
+      0.0613,
+      0.0525
+    ]
+  },
+  "max_u16_quantization_abs_error": 1.1715e-05,
+  "spot_checks": [
+    {
+      "geo_level": "state",
+      "geo_code": "06",
+      "label": "California",
+      "pop_18plus": 30827105,
+      "raw_probs": {
+        "white": 0.378657,
+        "black": 0.054964,
+        "hispanic": 0.359531,
+        "api": 0.162697,
+        "other": 0.044152
+      },
+      "decoded_probs": {
+        "white": 0.378653,
+        "black": 0.054963,
+        "hispanic": 0.359533,
+        "api": 0.162692,
+        "other": 0.04416
+      }
+    },
+    {
+      "geo_level": "state",
+      "geo_code": "37",
+      "label": "North Carolina",
+      "pop_18plus": 8155099,
+      "raw_probs": {
+        "white": 0.636367,
+        "black": 0.198718,
+        "hispanic": 0.088817,
+        "api": 0.032219,
+        "other": 0.043879
+      },
+      "decoded_probs": {
+        "white": 0.636362,
+        "black": 0.198718,
+        "hispanic": 0.088823,
+        "api": 0.032212,
+        "other": 0.043885
+      }
+    },
+    {
+      "geo_level": "county",
+      "geo_code": "37063",
+      "label": "Durham County, NC",
+      "pop_18plus": 259565,
+      "raw_probs": {
+        "white": 0.443584,
+        "black": 0.334594,
+        "hispanic": 0.12739,
+        "api": 0.056471,
+        "other": 0.03796
+      },
+      "decoded_probs": {
+        "white": 0.44358,
+        "black": 0.3346,
+        "hispanic": 0.127382,
+        "api": 0.056474,
+        "other": 0.037964
+      }
+    },
+    {
+      "geo_level": "county",
+      "geo_code": "06037",
+      "label": "Los Angeles County, CA",
+      "pop_18plus": 7959791,
+      "raw_probs": {
+        "white": 0.279633,
+        "black": 0.077898,
+        "hispanic": 0.447591,
+        "api": 0.160302,
+        "other": 0.034576
+      },
+      "decoded_probs": {
+        "white": 0.279637,
+        "black": 0.077897,
+        "hispanic": 0.447593,
+        "api": 0.160296,
+        "other": 0.034577
+      }
+    },
+    {
+      "geo_level": "zip",
+      "geo_code": "02138",
+      "label": "Cambridge, MA (Harvard)",
+      "pop_18plus": 34063,
+      "raw_probs": {
+        "white": 0.620556,
+        "black": 0.065643,
+        "hispanic": 0.075654,
+        "api": 0.186067,
+        "other": 0.05208
+      },
+      "decoded_probs": {
+        "white": 0.620554,
+        "black": 0.065644,
+        "hispanic": 0.075654,
+        "api": 0.186069,
+        "other": 0.052079
+      }
+    },
+    {
+      "geo_level": "zip",
+      "geo_code": "10027",
+      "label": "Harlem / Morningside Heights, NY",
+      "pop_18plus": 53933,
+      "raw_probs": {
+        "white": 0.262678,
+        "black": 0.326609,
+        "hispanic": 0.240929,
+        "api": 0.118573,
+        "other": 0.051212
+      },
+      "decoded_probs": {
+        "white": 0.262684,
+        "black": 0.326604,
+        "hispanic": 0.240925,
+        "api": 0.118578,
+        "other": 0.051209
+      }
+    },
+    {
+      "geo_level": "zip",
+      "geo_code": "27601",
+      "label": "Downtown Raleigh, NC",
+      "pop_18plus": 8385,
+      "raw_probs": {
+        "white": 0.477162,
+        "black": 0.384854,
+        "hispanic": 0.067501,
+        "api": 0.027788,
+        "other": 0.042695
+      },
+      "decoded_probs": {
+        "white": 0.477165,
+        "black": 0.384848,
+        "hispanic": 0.067506,
+        "api": 0.027787,
+        "other": 0.042695
+      }
+    },
+    {
+      "geo_level": "zip",
+      "geo_code": "90210",
+      "label": "Beverly Hills, CA",
+      "pop_18plus": 17489,
+      "raw_probs": {
+        "white": 0.801647,
+        "black": 0.017611,
+        "hispanic": 0.058208,
+        "api": 0.068729,
+        "other": 0.053805
+      },
+      "decoded_probs": {
+        "white": 0.801648,
+        "black": 0.017609,
+        "hispanic": 0.058213,
+        "api": 0.068727,
+        "other": 0.053803
+      }
+    }
+  ]
+}

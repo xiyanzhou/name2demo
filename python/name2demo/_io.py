@@ -42,6 +42,36 @@ FULL_COLUMN_CANDIDATES = (
     "student_name",
 )
 
+ZIP_COLUMN_CANDIDATES = (
+    "zip_code",
+    "zipcode",
+    "zip",
+    "zcta",
+    "zcta5",
+    "postal_code",
+    "postalcode",
+    "zip5",
+)
+
+COUNTY_COLUMN_CANDIDATES = (
+    "county_fips",
+    "countyfips",
+    "cnty_fips",
+    "county",
+    "fips",
+    "county_code",
+    "county_geoid",
+)
+
+STATE_COLUMN_CANDIDATES = (
+    "state_abbr",
+    "state_code",
+    "state_fips",
+    "state",
+    "st",
+    "state_name",
+)
+
 
 def _match_candidate(columns: Sequence[str], candidates: Sequence[str]) -> str | None:
     norm_map = {
@@ -107,6 +137,35 @@ def resolve_name_columns(
     )
 
 
+def resolve_geo_columns(
+    columns: Sequence[str],
+    *,
+    zip: str | None = None,
+    county: str | None = None,
+    state: str | None = None,
+    auto_geo: bool = False,
+) -> tuple[str | None, str | None, str | None]:
+    """Validate explicit geographic columns and optionally auto-detect common geo columns."""
+    col_set = set(columns)
+
+    for arg_name, col in (("zip", zip), ("county", county), ("state", state)):
+        if col is not None and col not in col_set:
+            raise ValueError(
+                f"Column {col!r} specified for `{arg_name}` was not found. "
+                f"Available columns: {list(columns)}"
+            )
+
+    if not auto_geo:
+        return zip, county, state
+
+    res_zip = zip if zip is not None else _match_candidate(columns, ZIP_COLUMN_CANDIDATES)
+    res_county = (
+        county if county is not None else _match_candidate(columns, COUNTY_COLUMN_CANDIDATES)
+    )
+    res_state = state if state is not None else _match_candidate(columns, STATE_COLUMN_CANDIDATES)
+    return res_zip, res_county, res_state
+
+
 def _pl_to_pandas(df: pl.DataFrame) -> Any:
     import pandas as pd
 
@@ -149,8 +208,8 @@ def _read_table(
             return pl.read_excel(path, **kwargs)
         except Exception:
             try:
-                import pandas as pd  # noqa: F401
                 import openpyxl  # noqa: F401
+                import pandas as pd  # noqa: F401
             except ImportError as exc:
                 raise ImportError(
                     "Reading Excel (.xlsx/.xls) files requires `openpyxl` (and optionally `pandas`).\n"
@@ -195,7 +254,7 @@ def _write_table(df: pl.DataFrame, path: Path) -> None:
     if suffix == ".xlsx":
         try:
             import openpyxl  # noqa: F401
-            import pandas as pd
+            import pandas as pd  # noqa: F401
         except ImportError as exc:
             raise ImportError(
                 "Writing Excel (.xlsx) files requires `openpyxl` and `pandas`.\n"
@@ -227,15 +286,26 @@ def predict_file(
     first: str | None = None,
     last: str | None = None,
     full_name: str | None = None,
+    zip: str | None = None,
+    county: str | None = None,
+    state: str | None = None,
+    auto_geo: bool = False,
     tasks: Sequence[str] = ("gender", "race"),
     prefix: str = "",
     gender_threshold: float | None = None,
     race_threshold: float | None = None,
+    prior: Any = None,
+    smoothing: float | None = None,
+    include_geo_level: bool = False,
     separator: str | None = None,
     sheet_name: str | int | None = None,
     return_pandas: bool = False,
 ) -> Any:
     """Run demographic inference directly on a CSV, TSV, Parquet, NDJSON, Excel, or Stata file.
+
+    Supports optional Neural-BIFSG / BISG geographic fusion via `zip`, `county`, `state`
+    (or `auto_geo=True` to detect common geo columns automatically), custom `prior`,
+    `smoothing`, and `include_geo_level`.
 
     Best practice for social-science research: prefer the calibrated probability columns
     (`prob_female`, `prob_white`, `prob_black`, `prob_hispanic`, `prob_api`, `prob_other`)
@@ -244,14 +314,37 @@ def predict_file(
     in_path = Path(input_path)
     df = _read_table(in_path, separator=separator, sheet_name=sheet_name)
 
-    # Ensure selected name columns are String-typed even if a file had all-null columns.
-    res_first, res_last, res_full = resolve_name_columns(
+    res_zip, res_county, res_state = resolve_geo_columns(
         df.columns,
-        first=first,
-        last=last,
-        full_name=full_name,
-        tasks=tasks,
+        zip=zip,
+        county=county,
+        state=state,
+        auto_geo=auto_geo,
     )
+    has_geo = any(x is not None for x in (res_zip, res_county, res_state))
+    norm_tasks = tuple(t.lower() for t in tasks)
+
+    # Ensure selected name columns are String-typed even if a file had all-null columns.
+    if first is None and last is None and full_name is None and norm_tasks == ("race",) and has_geo:
+        try:
+            res_first, res_last, res_full = resolve_name_columns(
+                df.columns,
+                first=first,
+                last=last,
+                full_name=full_name,
+                tasks=tasks,
+            )
+        except ValueError:
+            res_first, res_last, res_full = None, None, None
+    else:
+        res_first, res_last, res_full = resolve_name_columns(
+            df.columns,
+            first=first,
+            last=last,
+            full_name=full_name,
+            tasks=tasks,
+        )
+
     cast_exprs = [
         pl.col(c).cast(pl.String)
         for c in (res_first, res_last, res_full)
@@ -264,10 +357,17 @@ def predict_file(
         first=res_first,
         last=res_last,
         full_name=res_full,
+        zip=res_zip,
+        county=res_county,
+        state=res_state,
+        auto_geo=False,
         tasks=tuple(tasks),
         prefix=prefix,
         gender_threshold=gender_threshold,
         race_threshold=race_threshold,
+        prior=prior,
+        smoothing=smoothing,
+        include_geo_level=include_geo_level,
     )
 
     if output is not None:

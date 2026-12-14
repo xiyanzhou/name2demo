@@ -25,6 +25,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -427,6 +428,42 @@ def test_notebook_and_colab_runner() -> None:
         assert tar_path.is_file() and tar_path.stat().st_size > 0
         rc = colab_runner.main(["--gpu", "A100", "--dry-run", "--mode", "script"])
         assert rc == 0
+
+        # Verify CI behavior when `colab` CLI is absent from PATH and DEFAULT_COLAB_BIN
+        missing_bin = str(Path(tmp) / "nonexistent_colab_bin")
+        with (
+            mock.patch.object(colab_runner.shutil, "which", return_value=None),
+            mock.patch.object(colab_runner, "DEFAULT_COLAB_BIN", missing_bin),
+        ):
+            assert colab_runner.resolve_colab_bin(dry_run=True) == "colab"
+            assert (
+                colab_runner.resolve_colab_bin("/custom/colab", dry_run=False)
+                == "/custom/colab"
+            )
+            assert (
+                colab_runner.main(["--gpu", "A100", "--dry-run", "--mode", "script"])
+                == 0
+            )
+            assert (
+                colab_runner.main(["--gpu", "A100", "--dry-run", "--mode", "notebook"])
+                == 0
+            )
+            for fn in (
+                lambda: colab_runner.resolve_colab_bin(dry_run=False),
+                lambda: colab_runner.run_colab_job(
+                    training_dir=training_dir,
+                    local_artifact_dir=Path(tmp) / "arts",
+                    dry_run=False,
+                ),
+            ):
+                try:
+                    fn()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise AssertionError(
+                        "Expected FileNotFoundError when `colab` is missing and dry_run=False"
+                    )
     print(f"[PASS] build_notebook.py & colab_runner.py ({summary})")
 
 

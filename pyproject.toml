@@ -82,6 +82,8 @@ include = [
     { path = "assets/name2demo.onnx", format = "sdist" },
     { path = "assets/tokenizer.json", format = "sdist" },
     { path = "assets/model_metadata.json", format = "sdist" },
+    { path = "assets/geo_census2020.bin", format = "sdist" },
+    { path = "assets/geo_metadata.json", format = "sdist" },
 ]
 exclude = [
     "docs/assets/**",
