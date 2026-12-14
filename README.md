@@ -1,82 +1,61 @@
-# `name2demo`
+<p align="center"><img src="https://raw.githubusercontent.com/xiyanzhou/name2demo/main/docs/assets/name2demo-banner.png" alt="name2demo: Demographic inference from personal names" width="960"></p>
 
-[![PyPI version](https://img.shields.io/pypi/v/name2demo.svg)](https://pypi.org/project/name2demo/)
-[![CI](https://github.com/xiyanzhou/name2demo/actions/workflows/ci.yml/badge.svg)](https://github.com/xiyanzhou/name2demo/actions/workflows/ci.yml)
-[![Python >=3.11](https://img.shields.io/pypi/pyversions/name2demo.svg)](https://pypi.org/project/name2demo/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/xiyanzhou/name2demo/blob/main/LICENSE)
+<p align="center">
+  <a href="https://pypi.org/project/name2demo/"><img src="https://img.shields.io/pypi/v/name2demo.svg" alt="PyPI"></a>
+  <a href="https://github.com/xiyanzhou/name2demo/actions/workflows/ci.yml"><img src="https://github.com/xiyanzhou/name2demo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
+  <a href="https://github.com/xiyanzhou/name2demo/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
+</p>
 
-Fast, zero-PyTorch demographic (**gender** and **US Census/OMB race/ethnicity**) inference from personal names — powered by an embedded **7.05 MB ONNX Transformer (`name2demo-v1`, 3.63M parameters)** executed natively in pure Rust (`tract-onnx` + Rayon) with first-class **Polars**, **Pandas**, **direct file I/O**, and **CLI** support.
-
-## Highlights
-
-- **Single `pip install name2demo`:** Zero PyTorch, TensorFlow, C++ ONNX Runtime, or runtime network downloads. 100% offline and deterministic for IRB / PII research workflows.
-- **Compact Modern Transformer (`name2demo-v1`):** Morphological Unigram subword tokenizer (`4,096` vocab, 0% OOV, `max_seq_len = 24`) + 6-layer Transformer encoder (`d_model = 192`, `6` heads, `head_dim = 32`, `d_ff = 512`, Pre-RMSNorm, RoPE, QK-Norm, SwiGLU) with dual task-query attention pooling, trained with **Muon + AdamW**, US-2020 IPF prior alignment, and post-hoc temperature calibration.
-- **Multi-Million-Row CPU Throughput:** Zero-allocation Unicode NFKD normalization, `ahash` deduplication, length-bucketed (`L = 10, 16, 24`) Rayon parallel inference, and zero-copy Arrow `Struct` scatter.
-- **Built for Data Engineers & Social Scientists:** Native `pyo3-polars` expressions (`DataFrame` & `LazyFrame`), optional Pandas `Series`/`DataFrame` accessors, one-line file scoring (`.csv`, `.tsv`, `.parquet`, `.ndjson`, `.xlsx`, Stata `.dta`), smart Rust `split_full_name()`, and a zero-code `name2demo` CLI.
+`name2demo` is a Python package for estimating gender and US Census/OMB race/ethnicity probabilities from personal names. It bundles a 7.05 MB ONNX Transformer (`name2demo-v1`, 3.63M parameters) executed in Rust (`tract-onnx` and Rayon), so it runs offline with no PyTorch, TensorFlow, C++ ONNX Runtime, or network downloads. Pass a Polars or pandas DataFrame, a file path (`.csv`, `.tsv`, `.parquet`, `.ndjson`, `.xlsx`, `.dta`), a single string, or run the `name2demo` CLI.
 
 ## Installation
 
-```bash
-# Core package (pure-Rust embedded model, Polars, CLI, CSV/TSV/Parquet/NDJSON)
-pip install name2demo
+`name2demo` requires Python 3.11 or newer:
 
-# With Pandas integration & Stata (.dta) support
+```bash
+pip install name2demo
+```
+
+Optional extras add pandas, Stata `.dta`, and Excel `.xlsx` support:
+
+```bash
+# pandas integration and Stata (.dta) files
 pip install "name2demo[pandas]"
 
-# With all optional integrations (Pandas, Stata .dta, Excel .xlsx)
+# pandas, Stata (.dta), and Excel (.xlsx) files
 pip install "name2demo[all]"
 ```
 
-## Benchmarks & Evaluation (`name2demo-v1`)
-
-Full calibration and multi-mode evaluation tables are available in [docs/eval_report.md](https://github.com/xiyanzhou/name2demo/blob/main/docs/eval_report.md). Architecture and data design details are in [docs/research_and_design.md](https://github.com/xiyanzhou/name2demo/blob/main/docs/research_and_design.md).
-
-### Accuracy & Calibration (US-2020 National Prior-Weighted)
-
-| Benchmark | Mode | Key Metrics |
-| :--- | :--- | :--- |
-| **NCSBE Real-World Stratified Voters** (`n = 50,000`) | `(first, last)` Race | Acc **81.66%**, Top-2 **93.06%**, 4-class Macro-F1 **0.765**, 5-class Macro-F1 **0.651**, Macro AUROC **0.889** (W-AUROC **0.908**), **ECE 0.0081** |
-| **NCSBE Real-World Stratified Voters** (`n = 49,085`) | `(first, last)` Gender | Acc **97.34%**, Macro-F1 **0.973**, AUROC **0.9958**, **ECE 0.0044** |
-| **Census 2020 Strictly Unseen Surnames** (`n = 12,313`) | `last_only` Race | Top-1 Agreement **91.63%**, MAE **0.0545**, White/Black/Hispanic mean bias **within ±0.0006** |
-| **Census 2020 Strictly Unseen First Names** (`n = 4,303`) | `first_only` Race | Top-1 Agreement **88.01%**, KL **0.1739**, MAE **0.0785** |
-| **Tzioumis (2018) HMDA External OOD** (`n = 4,250` / unseen `357`) | `first_only` Race | Top-1 Agreement **96.86%** (strictly unseen **94.59%**), API $R^2$ **0.898** |
-| **`nomquamgender` External OOD** (`Top-50k`) | `first_only` Gender | Top-1 Agreement **96.64%**, $R^2$ **0.935**, MAE **0.0458** |
-
-### Pure-Rust CPU Throughput (Local Release Build, Zero GPU / Zero PyTorch)
-
-| Workload | Elapsed | Throughput |
-| :--- | ---: | ---: |
-| Cold engine initialization (compile `L = 10, 16, 24` plans once) | `229.5 ms` | — |
-| `10,000` strictly unique `(first, last)` pairs (joint race + gender) | `1.986 s` | **5,036 unique pairs/sec** |
-| `1,000,000` rows `(first, last)` Polars `LazyFrame` (5k unique pairs) | `1.237 s` | **808,377 rows/sec** |
-| `1,000,000` rows `first_only` gender Polars `LazyFrame` (2k unique names) | `0.473 s` | **2,116,102 rows/sec** |
-
 ## Quickstart
 
-### Zero-Code CLI
+### Command line
+
+Look up a single name or score a CSV, TSV, Parquet, Excel, or Stata file directly:
 
 ```bash
-# Quick single-name lookup
 name2demo "Dr. María Elena De La Cruz Jr."
 name2demo --first Andrea --last Rossi
 
-# Score a CSV, TSV, Parquet, Excel (.xlsx), or Stata (.dta) file directly
 name2demo respondents.csv -o respondents_scored.csv
 name2demo authors.xlsx --full-name author_name -o authors_scored.csv
 name2demo panel.dta --first fname --last lname --gender-threshold 0.7 -o panel_scored.dta
 ```
 
-### One-Line File API (Social Science Workflows)
+### Files
+
+`predict_file` detects the file format and common name columns (`first_name`/`fname`, `last_name`/`lname`, `full_name`/`name`) automatically:
 
 ```python
 import name2demo
 
-# Auto-detects file format and common column names (first_name/fname, last_name/lname, full_name/name)
 df = name2demo.predict_file("survey.csv", output="survey_scored.csv")
 pdf = name2demo.predict_file("panel.dta", first="fname", last="lname", return_pandas=True)
 ```
 
-### Native Polars Expressions (`DataFrame` & `LazyFrame`)
+### Polars
+
+Expressions work on both `DataFrame` and `LazyFrame`. Joint prediction returns gender and race probabilities in one forward pass:
 
 ```python
 import polars as pl
@@ -87,22 +66,23 @@ df = pl.DataFrame({
     "last":  ["De La Cruz", "Chen", "Washington", "Rossi"],
 })
 
-# Single-pass joint inference (returns both gender & US race in 1 forward pass)
 out = df.lazy().with_columns(
     demo=name2demo.predict(pl.col("first"), pl.col("last"))
 ).unnest("demo").collect()
 
-# Expr namespace accessors (supports (first, last), last-only, first-only, and full_name)
+# Expr namespace accessors support (first, last), last-only, first-only, and full_name
 out = df.with_columns(
     g=pl.col("first").name2demo.predict_gender(pl.col("last"), threshold=0.7),
     r=pl.col("first").name2demo.predict_race("last"),
 )
 
-# Beginner-friendly flat DataFrame helper
+# Append flat output columns directly to a DataFrame
 out = df.name2demo.predict(first="first", last="last")
 ```
 
-### First-Class Pandas Integration (`pip install "name2demo[pandas]"`)
+### Pandas
+
+When installed with `pip install "name2demo[pandas]"`, functional helpers and `.name2demo` accessors run through the Rust batch engine and preserve the input index:
 
 ```python
 import pandas as pd
@@ -113,15 +93,14 @@ df = pd.DataFrame({
     "last_name":  ["Lovelace", "Nuñez", "Chen"],
 })
 
-# Functional API aligned to input index
 g_df = name2demo.predict_gender(df["first_name"])
 r_df = name2demo.predict_race(df["first_name"], df["last_name"])
 
-# Custom DataFrame/Series accessors (zero Python row loops)
-scored = df.name2demo.predict()  # auto-detects first_name & last_name
+# Auto-detects first_name and last_name columns
+scored = df.name2demo.predict()
 ```
 
-### Scalar & List Helpers
+### Single names and lists
 
 ```python
 import name2demo
@@ -132,13 +111,46 @@ name2demo.predict("Smith, John A., Jr.")
 name2demo.split_full_name("Dr. María Elena De La Cruz Jr.")  # ("maria", "de la cruz")
 ```
 
-## Responsible Research Notice
+## Model and evaluation
 
-`name2demo` is designed for **aggregate population-level statistical research, scientometrics, and equity auditing** where self-reported demographic attributes are unavailable. Name-based predictions are probabilistic proxies tied to US Census / administrative reference populations and must **never** be treated as verified individual identity or used for individual-level decisions (hiring, credit, housing, healthcare, policing). In downstream regressions and group aggregations, always prefer the **calibrated probability columns** (`prob_female`, `prob_white`, `prob_black`, `prob_hispanic`, `prob_api`, `prob_other`) over hard argmax labels.
+`name2demo-v1` pairs a 4,096-token morphological Unigram subword tokenizer (0% OOV, `max_seq_len = 24`) with a 6-layer Transformer encoder (`d_model = 192`, 6 heads, `head_dim = 32`, `d_ff = 512`, Pre-RMSNorm, RoPE, QK-Norm, SwiGLU) and dual task-query attention pooling. The model is trained with Muon + AdamW, US-2020 Iterative Proportional Fitting (IPF) prior alignment, and post-hoc temperature calibration, then exported to a 7.05 MB FP16-weight ONNX graph. At inference time, the Rust backend applies Unicode NFKD normalization, deduplicates repeated names with `ahash`, buckets sequences at lengths `10`, `16`, and `24`, runs parallel batches on Rayon threads, and scatters results back into Arrow buffers.
 
-## Citation & License
+### Accuracy and calibration
 
-If you use `name2demo` in academic research, please cite:
+Metrics below are weighted to 2020 US national demographic priors:
+
+| Benchmark | Mode | Metrics |
+| :--- | :--- | :--- |
+| NCSBE real-world stratified voters (`n = 50,000`) | `(first, last)` race | Acc 81.66%, Top-2 93.06%, 4-class Macro-F1 0.765, 5-class Macro-F1 0.651, Macro AUROC 0.889 (W-AUROC 0.908), ECE 0.0081 |
+| NCSBE real-world stratified voters (`n = 49,085`) | `(first, last)` gender | Acc 97.34%, Macro-F1 0.973, AUROC 0.9958, ECE 0.0044 |
+| Census 2020 strictly unseen surnames (`n = 12,313`) | `last_only` race | Top-1 agreement 91.63%, MAE 0.0545, White/Black/Hispanic mean bias within ±0.0006 |
+| Census 2020 strictly unseen first names (`n = 4,303`) | `first_only` race | Top-1 agreement 88.01%, KL 0.1739, MAE 0.0785 |
+| Tzioumis (2018) HMDA external OOD (`n = 4,250` / unseen `357`) | `first_only` race | Top-1 agreement 96.86% (strictly unseen 94.59%), API R² 0.898 |
+| `nomquamgender` external OOD (`Top-50k`) | `first_only` gender | Top-1 agreement 96.64%, R² 0.935, MAE 0.0458 |
+
+### CPU throughput
+
+Measured on CPU with a local release build (no GPU, no PyTorch):
+
+| Workload | Elapsed | Throughput |
+| :--- | ---: | ---: |
+| Cold engine initialization (compile `L = 10, 16, 24` plans once) | `229.5 ms` | n/a |
+| `10,000` strictly unique `(first, last)` pairs (joint race and gender) | `1.986 s` | 5,036 unique pairs/sec |
+| `1,000,000` rows `(first, last)` Polars `LazyFrame` (5k unique pairs) | `1.237 s` | 808,377 rows/sec |
+| `1,000,000` rows `first_only` gender Polars `LazyFrame` (2k unique names) | `0.473 s` | 2,116,102 rows/sec |
+
+## Documentation
+
+- [Evaluation and calibration report](https://github.com/xiyanzhou/name2demo/blob/main/docs/eval_report.md): full calibration tables and per-class breakdowns across all held-out and external OOD benchmarks.
+- [Research and architecture notes](https://github.com/xiyanzhou/name2demo/blob/main/docs/research_and_design.md): dataset sources, prior-shift alignment, `name2demo-v1` architecture specification, and ONNX runtime contract.
+
+## Responsible use
+
+`name2demo` is intended for aggregate population-level research, scientometrics, and equity auditing when self-reported demographic data are unavailable. Predictions are probabilistic estimates derived from US Census and administrative reference populations. Do not treat them as verified individual identity or use them for individual decisions such as hiring, credit, housing, healthcare, or policing. In downstream regressions and group aggregations, use the calibrated probability columns (`prob_female`, `prob_white`, `prob_black`, `prob_hispanic`, `prob_api`, `prob_other`) instead of hard argmax labels.
+
+## Citation and license
+
+If you use `name2demo` in academic work, please cite:
 
 ```bibtex
 @software{zhou2026name2demo,
@@ -150,4 +162,4 @@ If you use `name2demo` in academic research, please cite:
 }
 ```
 
-Released under the [MIT License](https://github.com/xiyanzhou/name2demo/blob/main/LICENSE).
+Licensed under MIT; see [LICENSE](https://github.com/xiyanzhou/name2demo/blob/main/LICENSE).

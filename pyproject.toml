@@ -84,6 +84,7 @@ include = [
     { path = "assets/model_metadata.json", format = "sdist" },
 ]
 exclude = [
+    "docs/assets/**",
     "training/artifacts/**",
     "training/smoke_*",
     "dist/**",

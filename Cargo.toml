@@ -10,6 +10,7 @@ repository = "https://github.com/xiyanzhou/name2demo"
 keywords = ["demographics", "names", "polars", "onnx", "nlp"]
 categories = ["science", "text-processing", "algorithms"]
 exclude = [
+    "docs/assets/*",
     "training/artifacts/*",
     "training/smoke_*",
     "dist/*",
