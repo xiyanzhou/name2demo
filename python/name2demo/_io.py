@@ -231,19 +231,91 @@ def resolve_covariate_columns(
 
 
 def _pl_to_pandas(df: pl.DataFrame) -> Any:
+    """Convert a Polars DataFrame to pandas, falling back cleanly when pyarrow is absent."""
     import pandas as pd
 
     try:
         return df.to_pandas()
-    except ModuleNotFoundError:
-        return pd.DataFrame(df.to_dict(as_series=False))
+    except ImportError:
+        is_empty = len(df) == 0
+        data: dict[str, Any] = {}
+        for name, dtype in df.schema.items():
+            vals = [] if is_empty else df[name].to_list()
+            has_nulls = not is_empty and df[name].null_count() > 0
+            if dtype == pl.Boolean:
+                pd_dtype = "boolean" if has_nulls else "bool"
+                data[name] = pd.Series(vals, dtype=pd_dtype)
+            elif dtype.is_integer():
+                if dtype == pl.UInt64:
+                    pd_dtype = "UInt64" if has_nulls else "uint64"
+                else:
+                    pd_dtype = "Int64" if has_nulls else "int64"
+                data[name] = pd.Series(vals, dtype=pd_dtype)
+            elif dtype.is_float():
+                data[name] = pd.Series(vals, dtype="float64")
+            else:
+                data[name] = pd.Series(vals, dtype="object" if is_empty else None)
+        return pd.DataFrame(data)
+
+
+def _pandas_col_to_pl(name: str, series: Any, pd: Any) -> pl.Series:
+    """Convert a single pandas Series to a Polars Series without requiring pyarrow."""
+    dt = series.dtype
+    if len(series) > 0:
+        vals: list[Any] = []
+        has_non_null = False
+        for v in series.tolist():
+            try:
+                is_na = bool(pd.isna(v))
+            except (TypeError, ValueError):
+                is_na = False
+            if is_na:
+                vals.append(None)
+            else:
+                vals.append(v)
+                has_non_null = True
+
+        if has_non_null:
+            try:
+                return pl.Series(name, vals)
+            except (TypeError, OverflowError, ValueError):
+                try:
+                    return pl.Series(name, vals, strict=False)
+                except (TypeError, OverflowError, ValueError):
+                    return pl.Series(
+                        name,
+                        [None if v is None else str(v) for v in vals],
+                        dtype=pl.String,
+                    )
+    else:
+        vals = []
+
+    if pd.api.types.is_bool_dtype(dt):
+        return pl.Series(name, vals, dtype=pl.Boolean)
+    if pd.api.types.is_integer_dtype(dt):
+        return pl.Series(name, vals, dtype=pl.Int64)
+    if pd.api.types.is_float_dtype(dt):
+        return pl.Series(name, vals, dtype=pl.Float64)
+    if pd.api.types.is_datetime64_any_dtype(dt):
+        return pl.Series(name, vals, dtype=pl.Datetime)
+    if isinstance(dt, pd.StringDtype):
+        return pl.Series(name, vals, dtype=pl.String)
+    return pl.Series(name, vals, dtype=pl.String if len(vals) == 0 else pl.Null)
 
 
 def _pandas_to_pl(pdf: Any) -> pl.DataFrame:
+    """Convert a pandas DataFrame to Polars, falling back cleanly when pyarrow is absent."""
     try:
         return pl.from_pandas(pdf)
-    except ModuleNotFoundError:
-        return pl.DataFrame({str(c): pdf[c].tolist() for c in pdf.columns})
+    except ImportError:
+        import pandas as pd
+
+        return pl.DataFrame(
+            [
+                _pandas_col_to_pl(str(col), pdf.iloc[:, idx], pd)
+                for idx, col in enumerate(pdf.columns)
+            ]
+        )
 
 
 def _read_table(
@@ -334,7 +406,16 @@ def _write_table(df: pl.DataFrame, path: Path) -> None:
                 "Writing Stata (.dta) files requires `pandas`.\n"
                 "Install with: pip install 'name2demo[stata]'"
             ) from exc
-        _pl_to_pandas(df).to_stata(path, write_index=False, version=118)
+        pdf = _pl_to_pandas(df)
+        for col in pdf.columns:
+            s = pdf[col]
+            if (
+                len(s) > 0
+                and (pd.api.types.is_string_dtype(s.dtype) or s.dtype == object)
+                and s.isna().all()
+            ):
+                pdf[col] = ""
+        pdf.to_stata(path, write_index=False, version=118)
         return
 
     raise ValueError(

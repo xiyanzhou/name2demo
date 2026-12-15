@@ -153,6 +153,131 @@ def test_predict_file_csv_tsv_parquet_ndjson(tmp_path: Path) -> None:
     assert "race" not in df_nd.columns
 
 
+def test_predict_file_xlsx_roundtrip(tmp_path: Path) -> None:
+    pytest.importorskip("openpyxl")
+
+    src_pdf = pd.DataFrame(
+        {
+            "respondent_id": [1, 2, 3, 4],
+            "first_name": ["Ada", "Dr. José", "Wei", None],
+            "last_name": ["Lovelace", "De La Cruz", "Chen", None],
+            "score": [1.5, float("nan"), 2.0, float("nan")],
+            "empty_note": [None, None, None, None],
+        }
+    )
+    xlsx_in = tmp_path / "people.xlsx"
+    xlsx_out = tmp_path / "people_out.xlsx"
+    src_pdf.to_excel(xlsx_in, index=False)
+
+    df_xlsx = name2demo.predict_file(xlsx_in, output=xlsx_out)
+    assert isinstance(df_xlsx, pl.DataFrame)
+    assert xlsx_out.exists()
+    assert len(df_xlsx) == 4
+    assert df_xlsx["gender"].to_list()[:3] == ["female", "male", "male"]
+    assert df_xlsx["gender"][3] is None
+    assert df_xlsx["race"][1] == "hispanic"
+    assert df_xlsx["race"][3] is None
+
+    reloaded = pd.read_excel(xlsx_out)
+    assert len(reloaded) == 4
+    assert reloaded["gender"].iloc[0] == "female"
+    assert pd.isna(reloaded["gender"].iloc[3])
+    assert "prob_hispanic" in reloaded.columns
+
+    pdf_out = name2demo.predict_file(xlsx_in, return_pandas=True)
+    assert isinstance(pdf_out, pd.DataFrame)
+    assert len(pdf_out) == 4
+    assert pdf_out["gender"].iloc[:3].tolist() == ["female", "male", "male"]
+    assert pd.isna(pdf_out["gender"].iloc[3])
+
+
+def test_predict_file_dta_roundtrip(tmp_path: Path) -> None:
+    src_pdf = pd.DataFrame(
+        {
+            "respondent_id": [1, 2, 3, 4],
+            "first_name": ["Ada", "Dr. José", "Wei", ""],
+            "last_name": ["Lovelace", "De La Cruz", "Chen", ""],
+            "age": [36.0, float("nan"), 41.0, 29.0],
+            "group": pd.Categorical(["a", "b", "a", None]),
+        }
+    )
+    dta_in = tmp_path / "people.dta"
+    dta_out = tmp_path / "people_out.dta"
+    src_pdf.to_stata(dta_in, write_index=False, version=118)
+
+    df_dta = name2demo.predict_file(dta_in, output=dta_out)
+    assert isinstance(df_dta, pl.DataFrame)
+    assert dta_out.exists()
+    assert len(df_dta) == 4
+    assert df_dta["gender"].to_list()[:3] == ["female", "male", "male"]
+    assert df_dta["gender"][3] is None
+    assert df_dta["race"][1] == "hispanic"
+    assert df_dta["race"][3] is None
+
+    reloaded = pd.read_stata(dta_out)
+    assert len(reloaded) == 4
+    assert reloaded["gender"].iloc[:3].tolist() == ["female", "male", "male"]
+    assert reloaded["gender"].iloc[3] == ""
+    assert "prob_female" in reloaded.columns
+    assert "prob_hispanic" in reloaded.columns
+
+    # All-empty name columns should still round-trip cleanly to Stata
+    empty_names_in = tmp_path / "empty_names.dta"
+    empty_names_out = tmp_path / "empty_names_out.dta"
+    pd.DataFrame({"first_name": ["", ""], "last_name": ["", ""]}).to_stata(
+        empty_names_in, write_index=False, version=118
+    )
+    empty_res = name2demo.predict_file(empty_names_in, output=empty_names_out)
+    assert empty_names_out.exists()
+    assert empty_res["gender"].null_count() == 2
+    assert empty_res["race"].null_count() == 2
+
+
+def test_io_pandas_polars_fallback_dtypes() -> None:
+    from name2demo._io import _pandas_to_pl, _pl_to_pandas
+
+    pdf = pd.DataFrame(
+        {
+            "str_nan": pd.Series(["Ada", None], dtype="str"),
+            "str_na": pd.Series(["José", pd.NA], dtype="string"),
+            "nullable_int": pd.Series([1, pd.NA], dtype="Int64"),
+            "nullable_float": pd.Series([1.5, pd.NA], dtype="Float64"),
+            "nullable_bool": pd.Series([True, pd.NA], dtype="boolean"),
+            "mixed_zip": pd.Series([20001, "02138"], dtype=object),
+            "all_nan_float": pd.Series([float("nan"), float("nan")], dtype="float64"),
+        }
+    )
+    pl_df = _pandas_to_pl(pdf)
+    assert pl_df.schema["str_nan"] == pl.String
+    assert pl_df["str_nan"].to_list() == ["Ada", None]
+    assert pl_df["str_na"].to_list() == ["José", None]
+    assert pl_df.schema["nullable_int"] == pl.Int64
+    assert pl_df["nullable_int"].to_list() == [1, None]
+    assert pl_df.schema["nullable_float"] == pl.Float64
+    assert pl_df["nullable_float"].to_list() == [1.5, None]
+    assert pl_df.schema["nullable_bool"] == pl.Boolean
+    assert pl_df["nullable_bool"].to_list() == [True, None]
+    assert pl_df.schema["mixed_zip"] == pl.String
+    assert pl_df["mixed_zip"].to_list() == ["20001", "02138"]
+    assert pl_df.schema["all_nan_float"] == pl.Float64
+    assert pl_df["all_nan_float"].to_list() == [None, None]
+
+    roundtrip_pdf = _pl_to_pandas(pl_df)
+    assert list(roundtrip_pdf.columns) == list(pdf.columns)
+    assert roundtrip_pdf["mixed_zip"].tolist() == ["20001", "02138"]
+
+    # Empty DataFrame preservation
+    empty_pl = _pandas_to_pl(pdf.iloc[0:0])
+    assert len(empty_pl) == 0
+    assert empty_pl.schema["nullable_bool"] == pl.Boolean
+    assert empty_pl.schema["nullable_int"] == pl.Int64
+    assert empty_pl.schema["nullable_float"] == pl.Float64
+    assert empty_pl.schema["str_na"] == pl.String
+    empty_pdf = _pl_to_pandas(empty_pl)
+    assert len(empty_pdf) == 0
+    assert list(empty_pdf.columns) == list(pdf.columns)
+
+
 def test_predict_file_helpful_error_on_unknown_columns(tmp_path: Path) -> None:
     bad_csv = tmp_path / "mystery.csv"
     pl.DataFrame({"col_a": ["Ada"], "col_b": ["Lovelace"]}).write_csv(bad_csv)
