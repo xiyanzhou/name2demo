@@ -226,7 +226,7 @@ If you use `name2demo` in academic work, please cite:
   author  = {Zhou, Xiyan},
   title   = {name2demo: Demographic Inference from Personal Names},
   year    = {2026},
-  version = {0.1.0},
+  version = {0.1.1},
   url     = {https://github.com/xiyanzhou/name2demo}
 }
 ```

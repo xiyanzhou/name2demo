@@ -74,7 +74,7 @@ from name2demo._polars import (
     validate_smoothing,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 # Activate Pandas `.name2demo` accessors automatically if pandas is installed.
 register_pandas_accessors()
