@@ -319,7 +319,7 @@ def eval_probs(probs: np.ndarray, y_true: np.ndarray) -> dict[str, Any]:
         f1s.append(2 * tp / denom if denom > 0 else 0.0)
     macro_f1 = float(np.mean(f1s))
 
-    # Macro OvR AUROC (exact rank formula, no sklearn dep)
+    # Macro OvR AUROC (exact rank formula)
     aurocs = []
     for c in range(5):
         pos = y_true == c

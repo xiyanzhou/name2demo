@@ -27,9 +27,6 @@ python/name2demo/*.dylib
 *.gz
 data/raw/
 training/artifacts/
-training/smoke_name2demo.onnx
-training/smoke_tokenizer.json
-training/smoke_golden_io.json
 
 # OS / editor artifacts
 .DS_Store
