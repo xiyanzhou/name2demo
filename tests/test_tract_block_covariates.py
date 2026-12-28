@@ -57,7 +57,7 @@ def test_geo_info_and_new_top_level_exports(isolated_geo_cache: Path) -> None:
         assert callable(getattr(name2demo, attr))
 
 
-def test_tract_lookups_and_neural_bifsg_offline() -> None:
+def test_tract_lookups_and_bifsg_offline() -> None:
     # 11-digit string, integer, float, Census GEOID, and wru-style 6-digit + county/state
     t_durham = name2demo.lookup_geo(tract="37063000101")
     t_geoid = name2demo.lookup_geo(tract="1400000US37063000101")
@@ -99,7 +99,7 @@ def test_tract_lookups_and_neural_bifsg_offline() -> None:
     assert fb_state["geo_level"] == "state"
     assert fb_state["geo_code"] == "37"
 
-    # Neural-BIFSG tract shifts: Duke/Central Durham (85% Black) vs Manhattan vs LA
+    # BIFSG tract shifts: Duke/Central Durham (85% Black) vs Manhattan vs LA
     r_duke = name2demo.predict_race("Jordan", "Taylor", tract="37063001501", include_geo_level=True)
     r_nyc = name2demo.predict_race("Jordan", "Taylor", tract="36061013700", include_geo_level=True)
     r_la = name2demo.predict_race("Jordan", "Taylor", tract="06037207303", include_geo_level=True)
@@ -246,7 +246,7 @@ def test_register_geo_table_and_six_level_hierarchy(isolated_geo_cache: Path) ->
     assert g_ca["geo_code"] == "060372073031002"
     assert g_ca["prob_api"] == pytest.approx(0.75, abs=1e-4)
 
-    # Neural-BIFSG shifts cleanly between Hispanic-heavy Block 1001 and API-heavy Block 2005
+    # BIFSG shifts cleanly between Hispanic-heavy Block 1001 and API-heavy Block 2005
     r_b1 = name2demo.predict_race(
         "Jordan", "Taylor", block="370630001011001", include_geo_level=True
     )

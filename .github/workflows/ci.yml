@@ -64,9 +64,6 @@ jobs:
       - name: Run Python test suite (pytest)
         run: .venv/bin/pytest -v
 
-      - name: Run training harness verification
-        run: .venv/bin/python training/test_harness.py
-
       - name: Smoke test CLI & sdist packaging
         run: |
           .venv/bin/name2demo --version

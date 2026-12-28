@@ -1,66 +1,81 @@
 {
-  "model_version": "name2demo-v1",
-  "architecture": "NameTransformer",
-  "config": {
-    "model_version": "name2demo-v1",
-    "preset": "v1",
-    "vocab_size": 4096,
-    "num_segments": 4,
-    "max_seq_len": 24,
-    "d_model": 192,
-    "n_layers": 6,
-    "n_heads": 6,
-    "d_ff": 512,
-    "head_hidden": 96,
-    "num_gender_classes": 2,
-    "num_race_classes": 5,
-    "rope_theta": 1000.0,
-    "rms_eps": 1e-06,
-    "layerscale_init": 0.1,
-    "dropout": 0.1
+  "model_name": "name2demo-eb-gbdt",
+  "architecture": "EmpiricalBayesGBDT",
+  "model_version": "1.0.0",
+  "format_magic": "N2DCML01",
+  "format_version": 3,
+  "shipped_model_file": "name2demo.bin.zlib",
+  "shipped_model_bytes": 6221983,
+  "shipped_model_mb": 5.9337,
+  "shipped_model_sha256": "f5fbd3aede8642b74fd21b6bd63c4f6c174a4b385ee3fa225a557a4bf5ea6986",
+  "pi_model": [
+    0.5784000158309937,
+    0.12049999833106995,
+    0.18729999661445618,
+    0.06129999831318855,
+    0.05249999836087227
+  ],
+  "kappas": {
+    "race_first": 8.0,
+    "race_last": 8.0,
+    "gender_first": 6.0
   },
-  "param_info": {
-    "trainable_params": 3632359,
-    "buffer_elements": 770,
-    "total_params": 3632361
+  "dimensions": {
+    "dense_name_dim": 80,
+    "meta_race_dim": 72,
+    "meta_gender_dim": 32,
+    "morph_race_first_buckets": 131072,
+    "morph_race_last_buckets": 262144,
+    "morph_gender_first_buckets": 131072
   },
-  "tokenizer_vocab_size": 4096,
-  "shipped_variant": "fp16_weights",
-  "shipped_onnx_bytes": 7386806,
-  "shipped_onnx_mb": 7.0446,
-  "shipped_onnx_sha256": "9433c9441f86dd280ac486865b4fa88e5226c7628cf375f6fb50bd1dae06c42a",
-  "temperatures": {
-    "gender": 1.026458296446883,
-    "race": 1.037264138972021
+  "lexicon_sizes": {
+    "race_first": 73168,
+    "race_last": 210000,
+    "gender_first": 110000
   },
-  "input_contract": {
-    "input_ids": {
-      "dtype": "int64",
-      "shape": [
-        "batch",
-        "seq_len"
+  "gbdt": {
+    "race_rounds": 94,
+    "race_trees": 470,
+    "gender_rounds": 8,
+    "gender_trees": 8
+  },
+  "calibration": {
+    "race_temps": {
+      "first_last": 1.001281499862671,
+      "last_only": 1.0521200895309448,
+      "first_only": 0.975413978099823
+    },
+    "race_biases": {
+      "first_last": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "last_only": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "first_only": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
       ]
     },
-    "segment_ids": {
-      "dtype": "int64",
-      "shape": [
-        "batch",
-        "seq_len"
-      ]
+    "gender_temps": {
+      "first_last": 1.013433814048767,
+      "first_only": 0.9138162732124329
     },
-    "attention_mask": {
-      "dtype": "float32",
-      "shape": [
-        "batch",
-        "seq_len"
-      ]
-    },
-    "length_buckets": [
-      10,
-      16,
-      24
-    ],
-    "max_seq_len": 24
+    "gender_biases": {
+      "first_last": 0.0,
+      "first_only": 0.0
+    }
   },
   "output_contract": {
     "gender_probs": {
@@ -89,135 +104,109 @@
       ]
     }
   },
-  "variants": {
-    "fp32": {
-      "path": "/content/name2demo/artifacts/name2demo_fp32.onnx",
-      "audit": {
-        "opset_imports": {
-          "ai.onnx": 17
-        },
-        "op_counts": {
-          "Add": 62,
-          "Concat": 42,
-          "Constant": 269,
-          "Div": 26,
-          "Gather": 28,
-          "MatMul": 63,
-          "Mul": 136,
-          "ReduceMean": 26,
-          "Reshape": 28,
-          "Shape": 23,
-          "Sigmoid": 8,
-          "Slice": 26,
-          "Softmax": 9,
-          "Sqrt": 26,
-          "Sub": 13,
-          "Transpose": 33,
-          "Unsqueeze": 64
-        },
-        "custom_domain_ops": [],
-        "disallowed_ops": [],
-        "quant_ops": [],
-        "unknown_ops": [],
-        "ort_compatible": true,
-        "tract_friendly": true
+  "validation_summary": {
+    "race_fl_oov": {
+      "kl": 0.5318,
+      "ce": 0.6942,
+      "brier_soft": 0.2376,
+      "top1": 0.8374,
+      "hard_acc": 0.8191,
+      "hard_macro_f1": 0.5736,
+      "hard_auroc": 0.8674,
+      "hard_nll": 0.6168,
+      "hard_brier": 0.2909,
+      "hard_ece": 0.0608
+    },
+    "race_fl_rw_us_weighted": {
+      "acc": 0.8054,
+      "macro_f1": 0.623,
+      "auroc": 0.8798,
+      "nll": 0.6156,
+      "brier": 0.3009,
+      "ece": 0.0097
+    },
+    "race_last_oov": {
+      "kl": 0.1593,
+      "ce": 0.7616,
+      "brier_soft": 0.0781,
+      "top1": 0.926
+    },
+    "race_last_rw_us_weighted": {
+      "acc": 0.7614,
+      "macro_f1": 0.5366,
+      "auroc": 0.8254,
+      "nll": 0.7342,
+      "brier": 0.3636,
+      "ece": 0.0163
+    },
+    "race_first_oov": {
+      "kl": 0.1684,
+      "ce": 0.9599,
+      "brier_soft": 0.0958,
+      "top1": 0.865
+    },
+    "race_first_rw_us_weighted": {
+      "acc": 0.7164,
+      "macro_f1": 0.4851,
+      "auroc": 0.7805,
+      "nll": 0.8782,
+      "brier": 0.4302,
+      "ece": 0.0097
+    },
+    "gender_fl_oov": {
+      "acc": 0.9362,
+      "macro_f1": 0.936,
+      "auroc": 0.9811,
+      "nll": 0.1836,
+      "brier": 0.1086,
+      "ece": 0.0369
+    },
+    "gender_fl_rw": {
+      "acc": 0.9706,
+      "macro_f1": 0.9705,
+      "auroc": 0.9951,
+      "nll": 0.0828,
+      "brier": 0.0458,
+      "ece": 0.0024
+    },
+    "gender_first_oov": {
+      "kl": 0.0689,
+      "ce": 0.1493,
+      "brier_soft": 0.0399,
+      "top1": 0.9688
+    },
+    "gender_first_rw": {
+      "acc": 0.9706,
+      "macro_f1": 0.9705,
+      "auroc": 0.9951,
+      "nll": 0.0831,
+      "brier": 0.0458,
+      "ece": 0.0045
+    },
+    "stage1": {
+      "morph_race_first_val": {
+        "T": 0.8156989680255742,
+        "kl": 0.13497607222313956,
+        "ce": 0.9265245718682453,
+        "brier": 0.0721871985973963,
+        "top1": 0.8845132135588949
       },
-      "parity": {
-        "onnx_path": "/content/name2demo/artifacts/name2demo_fp32.onnx",
-        "file_size_bytes": 14644918,
-        "file_size_mb": 13.9665,
-        "atol": 1e-05,
-        "num_batches_tested": 4,
-        "total_samples_tested": 15,
-        "all_passed": true,
-        "outputs": {
-          "gender_probs": {
-            "name": "gender_probs",
-            "max_abs_diff": 1.4901161193847656e-07,
-            "mean_abs_diff": 1.8688539663950602e-08,
-            "p99_abs_diff": 1.3604760169982914e-07,
-            "max_prob_diff": 1.4901161193847656e-07,
-            "argmax_agreement": 1.0,
-            "passed": true
-          },
-          "race_probs": {
-            "name": "race_probs",
-            "max_abs_diff": 2.384185791015625e-07,
-            "mean_abs_diff": 3.566616214811802e-08,
-            "p99_abs_diff": 2.0533800125122093e-07,
-            "max_prob_diff": 2.384185791015625e-07,
-            "argmax_agreement": 1.0,
-            "passed": true
-          }
-        },
-        "ort_latency_ms_b1": 2.158,
-        "ort_latency_ms_b64": 53.163
+      "morph_race_last_val": {
+        "T": 0.9999624488909019,
+        "kl": 0.1716409395321824,
+        "ce": 0.7739621361499007,
+        "brier": 0.0834888829970146,
+        "top1": 0.9215951558258402
+      },
+      "morph_gender_first_val": {
+        "T": 0.8320759191856727,
+        "kl": 0.07099752368687556,
+        "ce": 0.15135630988890025,
+        "brier": 0.04101606939501171,
+        "top1": 0.9690164888297952
       }
     },
-    "fp16_weights": {
-      "path": "/content/name2demo/artifacts/name2demo_fp16_weights.onnx",
-      "audit": {
-        "opset_imports": {
-          "ai.onnx": 17
-        },
-        "op_counts": {
-          "Add": 62,
-          "Cast": 82,
-          "Concat": 42,
-          "Constant": 269,
-          "Div": 26,
-          "Gather": 28,
-          "MatMul": 63,
-          "Mul": 136,
-          "ReduceMean": 26,
-          "Reshape": 28,
-          "Shape": 23,
-          "Sigmoid": 8,
-          "Slice": 26,
-          "Softmax": 9,
-          "Sqrt": 26,
-          "Sub": 13,
-          "Transpose": 33,
-          "Unsqueeze": 64
-        },
-        "custom_domain_ops": [],
-        "disallowed_ops": [],
-        "quant_ops": [],
-        "unknown_ops": [],
-        "ort_compatible": true,
-        "tract_friendly": true
-      },
-      "parity": {
-        "onnx_path": "/content/name2demo/artifacts/name2demo_fp16_weights.onnx",
-        "file_size_bytes": 7386806,
-        "file_size_mb": 7.0446,
-        "atol": 0.0005,
-        "num_batches_tested": 4,
-        "total_samples_tested": 15,
-        "all_passed": true,
-        "outputs": {
-          "gender_probs": {
-            "name": "gender_probs",
-            "max_abs_diff": 4.6230852603912354e-05,
-            "mean_abs_diff": 1.1659533871958653e-05,
-            "p99_abs_diff": 4.620276391506195e-05,
-            "max_prob_diff": 4.6230852603912354e-05,
-            "argmax_agreement": 1.0,
-            "passed": true
-          },
-          "race_probs": {
-            "name": "race_probs",
-            "max_abs_diff": 0.00021886825561523438,
-            "mean_abs_diff": 2.374588705909749e-05,
-            "p99_abs_diff": 0.0001917421817779543,
-            "max_prob_diff": 0.00021886825561523438,
-            "argmax_agreement": 1.0,
-            "passed": true
-          }
-        },
-        "ort_latency_ms_b1": 2.056,
-        "ort_latency_ms_b64": 54.883
-      }
-    }
+    "model_bytes": 6221983,
+    "model_mb": 5.9337
   }
 }

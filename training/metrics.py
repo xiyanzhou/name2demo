@@ -734,7 +734,7 @@ class TemperatureScaler:
 class MultiHeadCalibrator:
     """Manages post-hoc temperature scaling for Gender and US Race heads.
 
-    Supports both global per-head temperatures (baked directly into ONNX) and
+    Supports both global per-head temperatures and
     optional per-input-mode temperatures (e.g., `race:first_last`,
     `race:last_only`, `race:first_only`, `gender:first_only`, `gender:first_last`).
     """

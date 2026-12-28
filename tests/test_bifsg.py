@@ -1,4 +1,4 @@
-"""Tests for Census 2020 geographic lookup and Neural-BIFSG / BISG Bayesian fusion."""
+"""Tests for Census 2020 geographic lookup and BIFSG / BISG Bayesian fusion."""
 
 from __future__ import annotations
 

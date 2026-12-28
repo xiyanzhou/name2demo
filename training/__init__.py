@@ -1,4 +1,4 @@
-"""Training, calibration, evaluation, ONNX export, and Colab packaging for name2demo."""
+"""Offline dataset preparation, model training, calibration, and evaluation."""
 
 from .metrics import (
     CalibrationResult,
@@ -9,12 +9,8 @@ from .metrics import (
     compute_ece,
     evaluate_hard_labels,
     evaluate_soft_labels,
-    format_calibration_summary,
-    format_hard_report_markdown,
-    format_soft_report_markdown,
     log_softmax_np,
     softmax_np,
-    to_json_serializable,
 )
 
 __all__ = [
@@ -26,10 +22,6 @@ __all__ = [
     "compute_ece",
     "evaluate_hard_labels",
     "evaluate_soft_labels",
-    "format_calibration_summary",
-    "format_hard_report_markdown",
-    "format_soft_report_markdown",
     "log_softmax_np",
     "softmax_np",
-    "to_json_serializable",
 ]

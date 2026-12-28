@@ -2,7 +2,7 @@
 //!
 //! Real-world demographic tables have massive name repetition (e.g., 1M rows often
 //! collapse to 5k–80k unique normalized names). Deduplicating with `ahash::AHashMap`
-//! and zero-allocation scratch buffers guarantees that neural inference runs strictly
+//! and zero-allocation scratch buffers guarantees that inference runs strictly
 //! once per unique normalized input, then scatters results straight back into Arrow buffers.
 
 use ahash::AHashMap;

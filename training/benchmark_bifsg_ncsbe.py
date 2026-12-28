@@ -1,19 +1,19 @@
-"""Strictly out-of-sample & population real-world Neural-BIFSG / BISG benchmark on NCSBE voter rolls.
+"""Out-of-sample and population BIFSG / BISG benchmark on NCSBE voter rolls.
 
 Downloads Durham County (`ncvoter32.zip`, 17.1 MB) and Alamance County (`ncvoter1.zip`,
 7.7 MB) from the NC State Board of Elections public S3 bucket and evaluates:
   1. Strictly unseen held-out names (`split_name_pair(nf, nl) == "test"`, with zero overlap against
-     `name2demo-v1` training/validation names).
+     training/validation names).
   2. Stratified population sample across all eligible Durham + Alamance voters
      (`--all-voters-sample N`, default 50,000; pass `0` to skip or `<0` for all voters).
 
 Compares all 11 baselines / fusion configurations:
   - `geo_only_county`, `geo_only_zip`
   - `name_only_last`, `name_only_first_last`
-  - `neural_bisg_last_zip`
-  - `neural_bifsg_county`, `neural_bifsg_zip`
-  - `neural_bifsg_zip_sex`, `neural_bifsg_zip_age`
-  - `neural_bifsg_zip_age_sex`, `neural_bifsg_zip_age_sex_party`
+  - `bisg_last_zip`
+  - `bifsg_county`, `bifsg_zip`
+  - `bifsg_zip_sex`, `bifsg_zip_age`
+  - `bifsg_zip_age_sex`, `bifsg_zip_age_sex_party`
 including per-class true vs predicted shares, geo-match breakdown (`zip` vs `county` fallback),
 and CFPB weighted-probability vs argmax vs 0.80-threshold aggregate share MAE.
 """
@@ -35,7 +35,7 @@ import numpy as np
 import polars as pl
 
 import name2demo
-from training.tokenizer import normalize_name, split_name_pair
+from training.normalize import normalize_name, split_name_pair
 
 RACE_LABELS = ("white", "black", "hispanic", "api", "other")
 PROB_COLS = [f"prob_{r}" for r in RACE_LABELS]
@@ -192,7 +192,7 @@ def load_ncsbe_voters(
                         )
                         kept_all += 1
 
-                    # Strict unseen-name test split (zero overlap with name2demo-v1 train/val!)
+                    # Strict unseen-name test split (zero overlap with train/val)
                     if split_name_pair(nf, nl) == "test":
                         _append_voter(
                             unseen_rows,
@@ -421,7 +421,7 @@ def build_benchmark_configs() -> list[tuple[str, Callable[[pl.DataFrame], pl.Dat
             ),
         ),
         (
-            "neural_bisg_last_zip",
+            "bisg_last_zip",
             lambda d: d.select(
                 r=name2demo.predict_race(
                     last=pl.col("last"),
@@ -432,7 +432,7 @@ def build_benchmark_configs() -> list[tuple[str, Callable[[pl.DataFrame], pl.Dat
             ),
         ),
         (
-            "neural_bifsg_county",
+            "bifsg_county",
             lambda d: d.select(
                 r=name2demo.predict_race(
                     pl.col("first"),
@@ -443,7 +443,7 @@ def build_benchmark_configs() -> list[tuple[str, Callable[[pl.DataFrame], pl.Dat
             ),
         ),
         (
-            "neural_bifsg_zip",
+            "bifsg_zip",
             lambda d: d.select(
                 r=name2demo.predict_race(
                     pl.col("first"),
@@ -455,7 +455,7 @@ def build_benchmark_configs() -> list[tuple[str, Callable[[pl.DataFrame], pl.Dat
             ),
         ),
         (
-            "neural_bifsg_zip_sex",
+            "bifsg_zip_sex",
             lambda d: d.select(
                 r=name2demo.predict_race(
                     pl.col("first"),
@@ -468,7 +468,7 @@ def build_benchmark_configs() -> list[tuple[str, Callable[[pl.DataFrame], pl.Dat
             ),
         ),
         (
-            "neural_bifsg_zip_age",
+            "bifsg_zip_age",
             lambda d: d.select(
                 r=name2demo.predict_race(
                     pl.col("first"),
@@ -481,7 +481,7 @@ def build_benchmark_configs() -> list[tuple[str, Callable[[pl.DataFrame], pl.Dat
             ),
         ),
         (
-            "neural_bifsg_zip_age_sex",
+            "bifsg_zip_age_sex",
             lambda d: d.select(
                 r=name2demo.predict_race(
                     pl.col("first"),
@@ -495,7 +495,7 @@ def build_benchmark_configs() -> list[tuple[str, Callable[[pl.DataFrame], pl.Dat
             ),
         ),
         (
-            "neural_bifsg_zip_age_sex_party",
+            "bifsg_zip_age_sex_party",
             lambda d: d.select(
                 r=name2demo.predict_race(
                     pl.col("first"),
@@ -593,7 +593,7 @@ def evaluate_split(title: str, df: pl.DataFrame) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Benchmark name2demo Neural-BIFSG / BISG on NCSBE Durham + Alamance voter rolls."
+        description="Benchmark name2demo BIFSG / BISG on NCSBE Durham + Alamance voter rolls."
     )
     parser.add_argument(
         "--cache-dir",

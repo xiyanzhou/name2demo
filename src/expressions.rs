@@ -461,7 +461,7 @@ fn predict_both(inputs: &[Series]) -> PolarsResult<Series> {
 }
 
 // ---------------------------------------------------------------------------
-// Geographic Lookup & Neural-BIFSG / Neural-BISG Polars Expression Plugins
+// Geographic Lookup & BIFSG / BISG Polars Expression Plugins
 // ---------------------------------------------------------------------------
 
 struct FlexF64(f64);
@@ -1102,7 +1102,7 @@ fn lookup_geo_expr(inputs: &[Series]) -> PolarsResult<Series> {
     build_geo_lookup_struct(inputs[0].name().clone(), &matches)
 }
 
-/// Predict US race/ethnicity via Neural-BIFSG / Neural-BISG / Geo-only from
+/// Predict US race/ethnicity via BIFSG / BISG / Geo-only from
 /// 5 columns `[first, last, zip, county, state]` or 11 columns
 /// `[first, last, zip, county, state, tract, block_group, block, age, sex, party]`
 /// and `BifsgKwargs`.
@@ -1123,7 +1123,7 @@ fn predict_race_geo(inputs: &[Series], kwargs: BifsgKwargs) -> PolarsResult<Seri
     })
 }
 
-/// Predict US race/ethnicity via Neural-BIFSG from 4 columns `[full_name, zip, county, state]`
+/// Predict US race/ethnicity via BIFSG from 4 columns `[full_name, zip, county, state]`
 /// or 10 columns `[full_name, zip, county, state, tract, block_group, block, age, sex, party]`
 /// and `BifsgKwargs`.
 #[polars_expr(output_type_func_with_kwargs=race_geo_output_dtype)]
@@ -1142,7 +1142,7 @@ fn predict_race_full_name_geo(inputs: &[Series], kwargs: BifsgKwargs) -> PolarsR
     })
 }
 
-/// Predict BOTH gender and Neural-BIFSG race/ethnicity in a single deduplicated pass from
+/// Predict BOTH gender and BIFSG race/ethnicity in a single deduplicated pass from
 /// 5 columns `[first, last, zip, county, state]` or 11 columns
 /// `[first, last, zip, county, state, tract, block_group, block, age, sex, party]`
 /// and `BifsgKwargs`.
@@ -1163,7 +1163,7 @@ fn predict_both_geo(inputs: &[Series], kwargs: BifsgKwargs) -> PolarsResult<Seri
     })
 }
 
-/// Predict BOTH gender and Neural-BIFSG race/ethnicity in a single deduplicated pass from
+/// Predict BOTH gender and BIFSG race/ethnicity in a single deduplicated pass from
 /// 4 columns `[full_name, zip, county, state]` or 10 columns
 /// `[full_name, zip, county, state, tract, block_group, block, age, sex, party]`
 /// and `BifsgKwargs`.

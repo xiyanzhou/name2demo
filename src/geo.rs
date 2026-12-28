@@ -62,8 +62,7 @@ const SCALE_U16: u16 = 65_535;
 const INV_SCALE_U16: f64 = 1.0 / 65_535.0;
 const SENTINEL_U16: u16 = u16::MAX;
 
-/// Canonical `name2demo-v1` all-ages training prior:
-/// `[white, black, hispanic, api, other]`.
+/// Canonical all-ages model training prior (`[white, black, hispanic, api, other]`).
 pub const PI_MODEL: [f64; 5] = [0.5784, 0.1205, 0.1873, 0.0613, 0.0525];
 
 /// Canonical 2020 US Census 18+ (50 States + DC, SUMLEV 010) marginal prior:

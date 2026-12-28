@@ -456,7 +456,7 @@ def predict_file(
 ) -> Any:
     """Run demographic inference directly on a CSV, TSV, Parquet, NDJSON, Excel, or Stata file.
 
-    Supports optional Neural-BIFSG / BISG geographic fusion via `zip`, `county`, `state`,
+    Supports optional BIFSG / BISG geographic fusion via `zip`, `county`, `state`,
     `tract`, `block_group`, `block` (or `auto_geo=True` to detect common geo columns
     automatically), explicit demographic/voter covariates (`age`, `sex`, `party`), custom
     `prior`, `party_priors`, `smoothing`, `include_geo_level`, and `auto_fetch`.

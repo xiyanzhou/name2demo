@@ -1,5 +1,5 @@
-//! Exact Bayesian fusion (Neural-BIFSG / Neural-BISG / Geo-only / Custom-prior)
-//! combining `name2demo-v1` calibrated name posteriors with 2020 US Census geography
+//! Exact Bayesian fusion (BIFSG / BISG / Geo-only / Custom-prior)
+//! combining `name2demo` calibrated name posteriors with 2020 US Census geography
 //! (Blocks, Block Groups, Tracts, ZCTAs, Counties, States), Census Table P12 (`age`, `sex`),
 //! and party registration (`party`) likelihoods.
 //!
@@ -18,7 +18,7 @@
 //! - When `geo` matches and no custom `prior` is supplied, `pi = PI_US_18PLUS`,
 //!   so `pi[r] / PI_US_18PLUS[r]` cancels analytically to `P_geo(r | geo, alpha)`.
 //! - When `geo` does not match (`GeoLevel::None`) and `name` is present without custom `prior`,
-//!   `pi = PI_MODEL`, giving exact backward parity with `name2demo-v1` when `age`/`sex`/`party`
+//!   `pi = PI_MODEL`, preserving exact name-only posteriors when `age`/`sex`/`party`
 //!   are absent, and multiplying `P_model(r | name) * L_demo * L_party` when covariates are given.
 //! - When `name` is missing and `geo` or covariates match, omits the name factor.
 //! - When `name`, `geo`, and all valid covariates are missing, returns `None`.
@@ -305,7 +305,7 @@ pub fn fuse_race(
         return None;
     }
 
-    // Preserve exact bit-for-bit name-only v1 parity when no geo/covariates/custom prior exist.
+    // Preserve exact name-only output when no geo, covariates, or custom prior exist.
     if let (Some(np), None, None, None, None) =
         (name_pred, geo_match, l_demo, l_party, cfg.prior)
     {
@@ -683,7 +683,7 @@ pub fn fuse_race_batch(
     }
 }
 
-/// Deduplicated Neural-BIFSG / Neural-BISG batch race prediction over `(first, last)` pairs.
+/// Deduplicated BIFSG / BISG batch race prediction over `(first, last)` pairs.
 pub fn predict_race_pair_bifsg_batch(
     dedup: &DedupPair,
     n: usize,
@@ -702,7 +702,7 @@ pub fn predict_race_pair_bifsg_batch(
     fuse_race_batch(n, &dedup.row_indices, &name_preds, geo_inputs, covs, cfg)
 }
 
-/// Deduplicated Neural-BISG batch race prediction over a single surname column.
+/// Deduplicated BISG batch race prediction over a single surname column.
 pub fn predict_race_single_bifsg_batch(
     dedup: &DedupSingle,
     n: usize,
@@ -721,7 +721,7 @@ pub fn predict_race_single_bifsg_batch(
     fuse_race_batch(n, &dedup.row_indices, &name_preds, geo_inputs, covs, cfg)
 }
 
-/// Geo/covariate-only batch race prediction (zero ONNX inference calls).
+/// Geo/covariate-only batch race prediction (zero name-model inference calls).
 pub fn predict_race_geoonly_batch(
     n: usize,
     geo_inputs: GeoInputs<'_>,
@@ -735,7 +735,7 @@ pub fn predict_race_geoonly_batch(
     fuse_race_batch(n, &null_idx, &[], geo_inputs, covs, cfg)
 }
 
-/// Deduplicated single-pass gender + Neural-BIFSG race prediction over `(first, last)` pairs.
+/// Deduplicated single-pass gender + BIFSG race prediction over `(first, last)` pairs.
 pub fn predict_both_pair_bifsg_batch(
     dedup: &DedupPair,
     n: usize,
@@ -828,17 +828,17 @@ mod tests {
     }
 
     #[test]
-    fn test_name_only_parity_with_v1() {
+    fn test_name_only_parity_without_geo() {
         let cfg = BifsgConfig::default();
-        let v1 = predict_race_one("maria", "garcia");
+        let base = predict_race_one("maria", "garcia");
         let b = predict_race_geo_one(
             "maria", "garcia", None, None, None, None, None, None, None, None, None, &cfg,
         )
         .unwrap();
         assert_eq!(b.geo_level, GeoLevel::None);
-        assert_eq!(b.race.probs, v1.probs);
+        assert_eq!(b.race.probs, base.probs);
 
-        // Unmatched geo also preserves exact v1 parity
+        // Unmatched geo also preserves exact name-only output
         let b_unmatched = predict_race_geo_one(
             "maria",
             "garcia",
@@ -855,7 +855,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(b_unmatched.geo_level, GeoLevel::None);
-        assert_eq!(b_unmatched.race.probs, v1.probs);
+        assert_eq!(b_unmatched.race.probs, base.probs);
     }
 
     #[test]

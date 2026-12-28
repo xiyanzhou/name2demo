@@ -49,7 +49,7 @@ P12_MAGIC = b"N2DP1201"
 FORMAT_VERSION = 1
 SCALE_U16 = 65535
 
-# name2demo-v1 training prior (2020 US Census all-ages 5-class OMB taxonomy)
+# Model training prior (2020 US Census all-ages 5-class OMB taxonomy)
 PI_MODEL: tuple[float, ...] = (0.5784, 0.1205, 0.1873, 0.0613, 0.0525)
 RACE_LABELS: tuple[str, ...] = ("white", "black", "hispanic", "api", "other")
 

@@ -1,8 +1,7 @@
-"""name2demo: Pure-Rust and Polars/pandas demographic inference from names, geography, and covariates.
+"""name2demo: Demographic inference from names, US Census geography, and covariates.
 
-Bundles the `name2demo-v1` Transformer (6 layers, 3.63M params, 7.05 MB FP16 ONNX,
-4096-token Unigram vocabulary) alongside embedded 2020 US Census tables in Rust
-(`tract-onnx` and Rayon):
+Bundles an embedded Rust inference engine (Empirical Bayes lexicons, morphological
+linear models, and residual GBDTs) with 2020 US Census tables:
 - 52 states/DC/PR, 3,221 counties, and 33,615 inhabited 5-digit ZCTAs (`geo_census2020.bin`)
 - 84,761 inhabited Census tracts (`geo_tracts2020.bin.zlib`)
 - 53 US/state and 3,221 county P12H-P12O Age x Sex x Race tables (`geo_p12_2020.bin.zlib`)
@@ -74,7 +73,7 @@ from name2demo._polars import (
     validate_smoothing,
 )
 
-__version__ = "0.1.1"
+__version__ = "1.0.0"
 
 # Activate Pandas `.name2demo` accessors automatically if pandas is installed.
 register_pandas_accessors()
@@ -476,7 +475,7 @@ def predict_race(
     - `predict_race("Maria", "Garcia")` or `predict_race(first="Maria", last="Garcia")`
     - `predict_race(first="Maria")` (first-name-only)
     - `predict_race(full_name="Dr. María De La Cruz")` (auto-split full name)
-    - Neural-BIFSG / BISG: pass `zip`, `county`, `state`, `tract`, `block_group`, `block`,
+    - BIFSG / BISG: pass `zip`, `county`, `state`, `tract`, `block_group`, `block`,
       `age`, `sex`, `party`, `prior`, `party_priors`, `smoothing`, `include_geo_level`, `auto_fetch`
     - Geo-only: `predict_race(county=pl.col("county"))` or `predict_race(tract="37063000101")`
     - Works identically with `pl.Expr`, `pl.Series`, `pd.Series`, `str`/`int`, and `list`.

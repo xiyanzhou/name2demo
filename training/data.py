@@ -16,7 +16,7 @@ Implements every live-verified open US dataset from `docs/research_and_design.md
   * `nomquamgender` cultural consensus dictionary (Gender)
 
 All outputs are normalized string-level records (`first`, `last`, soft/hard targets,
-weights) decoupled from any specific tokenizer or neural architecture, enforcing
+weights) decoupled from any specific model architecture, enforcing
 deterministic `blake2b` name-disjoint splits (`train < 85`, `val 85..91`, `test 92..99`).
 """
 
@@ -42,7 +42,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 
-from .tokenizer import (
+from .normalize import (
     GENDER_LABELS,
     RACE_LABELS,
     US_2020_RACE_PRIORS,

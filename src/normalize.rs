@@ -1,4 +1,4 @@
-//! Ultra-fast, zero-allocation-friendly Unicode & personal-name normalization.
+//! Unicode and personal-name normalization.
 //!
 //! Designed for scanning millions of Polars `String` rows with reusable scratch buffers:
 //! - ASCII fast-path skips Unicode NFKD iteration completely (~95%+ of US names).

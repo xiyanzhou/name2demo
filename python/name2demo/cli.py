@@ -134,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="name2demo",
         description=(
             "Predict gender and US race/ethnicity probabilities from personal names "
-            "(with optional Census 2020 Neural-BIFSG geography and age/sex/party covariates) "
+            "(with optional Census 2020 BIFSG geography and age/sex/party covariates) "
             "or directly from CSV/TSV/Parquet/NDJSON/Excel/Stata files."
         ),
     )

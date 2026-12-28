@@ -259,5 +259,5 @@ def test_polars_1m_row_throughput_smoke() -> None:
     ).item()
     assert r_sum < 1e-5
 
-    # Must complete well under 3 seconds for 1M rows on Phase 1 engine
+    # 1M rows should finish well under 3 seconds
     assert elapsed < 3.0, f"1M-row Polars smoke test took too long: {elapsed:.3f}s"

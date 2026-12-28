@@ -4,10 +4,10 @@
 pub mod bifsg;
 pub mod dedup;
 pub mod expressions;
+pub mod features;
 pub mod geo;
 pub mod model;
 pub mod normalize;
-pub mod tokenizer;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
