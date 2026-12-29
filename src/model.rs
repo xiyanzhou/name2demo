@@ -1,10 +1,12 @@
 //! Embedded Rust inference engine (`eb-gbdt`).
 //!
 //! Loads `assets/name2demo.bin.zlib` via `include_bytes!` and decompresses once in `OnceLock`:
-//! - Stage 1: Empirical Bayes blend of quantized lexicons (`O(log N)` binary search on `u64`
-//!   hashes) with L2-regularized sparse+dense morphological linear models.
-//! - Stage 2: Flat-array residual GBDTs on the Bayes base margin (race) and gender logit,
-//!   followed by mode-specific calibration.
+//! - Stage 1: Empirical Bayes blend of compositional 3-tier quantized lexicons (`sqrt(p)` u8,
+//!   delta-transposed sorted `u64` keys) with a dual-view classical OOV ensemble:
+//!   (a) L2-regularized sparse+dense discriminative linear models, and
+//!   (b) Generative interpolated Witten-Bell variable-order character n-gram LMs (`n=1..5`).
+//! - Stage 2: 5 mode-decoupled flat-array residual GBDTs (`race_fl`, `race_last`, `race_first`,
+//!   `gender_fl`, `gender_first`) followed by regime-aware `(T, b)` calibration.
 
 use std::io::Read;
 use std::sync::OnceLock;
@@ -13,12 +15,18 @@ use flate2::read::ZlibDecoder;
 use rayon::prelude::*;
 
 use crate::dedup::NamePairKey;
-use crate::features::{DENSE_NAME_DIM, SparseScratch, extract_dense_name_features, hash64};
+use crate::features::{
+    DENSE_NAME_DIM, LM_ALPHABET_SIZE, SparseScratch, encode_lm_symbols,
+    extract_dense_name_features, hash64,
+};
 
 const MAGIC: &[u8; 8] = b"N2DCML01";
-const FORMAT_VERSION: u32 = 3;
-const META_RACE_DIM: usize = 72;
-const META_GENDER_DIM: usize = 32;
+const FORMAT_VERSION: u32 = 1;
+const META_RACE_DIM: usize = 112;
+const META_GENDER_DIM: usize = 56;
+const RACE_REGIMES: usize = 7;
+const GENDER_REGIMES: usize = 4;
+const LM_MAX_ORDER: usize = 5;
 const PAR_THRESHOLD: usize = 512;
 
 /// Standard US Census / OMB 5-class race & ethnicity taxonomy.
@@ -111,12 +119,34 @@ impl<'a> ByteReader<'a> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
 
-    fn read_vec_u64(&mut self, n: usize) -> Result<Vec<u64>, String> {
-        Ok(self
-            .take(n * 8)?
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-            .collect())
+    fn read_sorted_u64_dt(&mut self, n: usize) -> Result<Vec<u64>, String> {
+        let bytes = self.take(n * 8)?;
+        let mut out = Vec::with_capacity(n);
+        let mut acc = 0u64;
+        for i in 0..n {
+            let mut le = [0u8; 8];
+            for b in 0..8 {
+                le[b] = bytes[b * n + i];
+            }
+            acc = acc.wrapping_add(u64::from_le_bytes(le));
+            out.push(acc);
+        }
+        Ok(out)
+    }
+
+    fn read_sorted_u32_dt(&mut self, n: usize) -> Result<Vec<u32>, String> {
+        let bytes = self.take(n * 4)?;
+        let mut out = Vec::with_capacity(n);
+        let mut acc = 0u32;
+        for i in 0..n {
+            let mut le = [0u8; 4];
+            for b in 0..4 {
+                le[b] = bytes[b * n + i];
+            }
+            acc = acc.wrapping_add(u32::from_le_bytes(le));
+            out.push(acc);
+        }
+        Ok(out)
     }
 
     fn read_vec_u16(&mut self, n: usize) -> Result<Vec<u16>, String> {
@@ -158,7 +188,7 @@ impl RaceLexicon {
     fn parse(r: &mut ByteReader<'_>) -> Result<Self, String> {
         let n = r.read_u32()? as usize;
         Ok(Self {
-            keys: r.read_vec_u64(n)?,
+            keys: r.read_sorted_u64_dt(n)?,
             probs_q: r.take(n * 5)?.to_vec(),
             log_cnt_q: r.take(n)?.to_vec(),
         })
@@ -171,7 +201,8 @@ impl RaceLexicon {
         let mut p = [0.0f64; 5];
         let mut s = 0.0f64;
         for c in 0..5 {
-            let v = ((self.probs_q[off + c] as f64) / 255.0).max(1e-4);
+            let q = (self.probs_q[off + c] as f64) / 255.0;
+            let v = (q * q).max(1e-5);
             p[c] = v;
             s += v;
         }
@@ -180,6 +211,83 @@ impl RaceLexicon {
             *v *= inv;
         }
         Some((p, ((self.log_cnt_q[idx] as f64) / 16.0).exp_m1()))
+    }
+
+    #[inline]
+    fn lookup_compositional(
+        &self,
+        name: &str,
+        kappa: f64,
+        pi_model: &[f64; 5],
+        cat_buf: &mut Vec<u8>,
+    ) -> Option<([f64; 5], f64, f64)> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some((p, cnt)) = self.lookup(hash64(name.as_bytes())) {
+            return Some((p, cnt, 3.0));
+        }
+
+        if name.contains(' ') || name.contains('-') || name.contains('\'') {
+            cat_buf.clear();
+            for &b in name.as_bytes() {
+                if b != b' ' && b != b'-' && b != b'\'' {
+                    cat_buf.push(b);
+                }
+            }
+            if !cat_buf.is_empty() && cat_buf.len() != name.len() {
+                if let Some((p, cnt)) = self.lookup(hash64(cat_buf)) {
+                    return Some((p, cnt * 0.85, 2.0));
+                }
+            }
+
+            let mut part_count = 0usize;
+            for tok in name.split(|c: char| c == ' ' || c == '-' || c == '\'') {
+                if tok.len() >= 2 {
+                    part_count += 1;
+                }
+            }
+            if part_count >= 2 {
+                let ln5 = 5.0f64.ln();
+                let mut p_comb = [0.0f64; 5];
+                let mut w_sum = 0.0f64;
+                let mut cnt_sum = 0.0f64;
+                let mut n_hits = 0usize;
+                for tok in name.split(|c: char| c == ' ' || c == '-' || c == '\'') {
+                    if tok.len() < 2 {
+                        continue;
+                    }
+                    if let Some((tp, tc)) = self.lookup(hash64(tok.as_bytes())) {
+                        let a = tc / (tc + kappa);
+                        let mut q = [0.0f64; 5];
+                        for r in 0..5 {
+                            q[r] = a * tp[r] + (1.0 - a) * pi_model[r];
+                        }
+                        let info = (1.0 - entropy5(&q) / ln5).max(0.15) * tc.ln_1p();
+                        for r in 0..5 {
+                            p_comb[r] += info * q[r];
+                        }
+                        w_sum += info;
+                        cnt_sum += tc;
+                        n_hits += 1;
+                    }
+                }
+                if n_hits > 0 && w_sum > 0.0 {
+                    let inv = 1.0 / w_sum;
+                    let mut s = 0.0f64;
+                    for v in &mut p_comb {
+                        *v *= inv;
+                        s += *v;
+                    }
+                    let inv_s = 1.0 / s;
+                    for v in &mut p_comb {
+                        *v *= inv_s;
+                    }
+                    return Some((p_comb, (cnt_sum / (n_hits as f64)) * 0.50, 1.0));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -193,7 +301,7 @@ impl GenderLexicon {
     fn parse(r: &mut ByteReader<'_>) -> Result<Self, String> {
         let n = r.read_u32()? as usize;
         Ok(Self {
-            keys: r.read_vec_u64(n)?,
+            keys: r.read_sorted_u64_dt(n)?,
             p_female_q: r.read_vec_u16(n)?,
             log_cnt_q: r.take(n)?.to_vec(),
         })
@@ -206,6 +314,70 @@ impl GenderLexicon {
             (self.p_female_q[idx] as f64) / 65535.0,
             ((self.log_cnt_q[idx] as f64) / 16.0).exp_m1(),
         ))
+    }
+
+    #[inline]
+    fn lookup_compositional(
+        &self,
+        name: &str,
+        kappa: f64,
+        cat_buf: &mut Vec<u8>,
+    ) -> Option<(f64, f64, f64)> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some((pf, cnt)) = self.lookup(hash64(name.as_bytes())) {
+            return Some((pf, cnt, 3.0));
+        }
+
+        if name.contains(' ') || name.contains('-') || name.contains('\'') {
+            cat_buf.clear();
+            for &b in name.as_bytes() {
+                if b != b' ' && b != b'-' && b != b'\'' {
+                    cat_buf.push(b);
+                }
+            }
+            if !cat_buf.is_empty() && cat_buf.len() != name.len() {
+                if let Some((pf, cnt)) = self.lookup(hash64(cat_buf)) {
+                    return Some((pf, cnt * 0.85, 2.0));
+                }
+            }
+
+            let mut part_count = 0usize;
+            for tok in name.split(|c: char| c == ' ' || c == '-' || c == '\'') {
+                if tok.len() >= 2 {
+                    part_count += 1;
+                }
+            }
+            if part_count >= 2 {
+                let ln2 = std::f64::consts::LN_2;
+                let mut z_sum = 0.0f64;
+                let mut w_sum = 0.0f64;
+                let mut cnt_sum = 0.0f64;
+                let mut n_hits = 0usize;
+                let mut idx_p = 0usize;
+                for tok in name.split(|c: char| c == ' ' || c == '-' || c == '\'') {
+                    if tok.len() < 2 {
+                        continue;
+                    }
+                    let pos_w = if idx_p == 0 { 1.0 } else { 0.55 };
+                    idx_p += 1;
+                    if let Some((tpf, tc)) = self.lookup(hash64(tok.as_bytes())) {
+                        let a = tc / (tc + kappa);
+                        let q = a * tpf + (1.0 - a) * 0.5;
+                        let info = pos_w * (1.0 - bin_entropy(q) / ln2).max(0.10) * tc.ln_1p();
+                        z_sum += info * logit(q);
+                        w_sum += info;
+                        cnt_sum += tc;
+                        n_hits += 1;
+                    }
+                }
+                if n_hits > 0 && w_sum > 0.0 {
+                    return Some((sigmoid(z_sum / w_sum), (cnt_sum / (n_hits as f64)) * 0.50, 1.0));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -304,6 +476,136 @@ impl QuantizedMorphGender {
             z += sv * ((self.w_sparse_q[b] as f64) * self.w_sparse_scale);
         }
         z / self.temp
+    }
+}
+
+struct QuantizedCharNgramLm {
+    temp: f64,
+    neg_scale: f64,
+    unigram_logp: Vec<f32>,
+    ngram_keys: Vec<u32>,
+    ngram_nlogp_q: Vec<u8>,
+    ctx_keys: Vec<u32>,
+    ctx_bo_q: Vec<u8>,
+}
+
+impl QuantizedCharNgramLm {
+    fn parse(r: &mut ByteReader<'_>, expected_classes: usize) -> Result<Self, String> {
+        let num_classes = r.read_u32()? as usize;
+        if num_classes != expected_classes {
+            return Err(format!(
+                "CharNgramLM num_classes mismatch: got {num_classes}, expected {expected_classes}"
+            ));
+        }
+        let temp = r.read_f32()? as f64;
+        let max_neg_logp = r.read_f32()? as f64;
+        let unigram_logp = r.read_vec_f32((LM_ALPHABET_SIZE as usize) * num_classes)?;
+        let n_ng = r.read_u32()? as usize;
+        let ngram_keys = r.read_sorted_u32_dt(n_ng)?;
+        let ngram_nlogp_q = r.take(n_ng * num_classes)?.to_vec();
+        let n_ctx = r.read_u32()? as usize;
+        let ctx_keys = r.read_sorted_u32_dt(n_ctx)?;
+        let ctx_bo_q = r.take(n_ctx * num_classes)?.to_vec();
+        Ok(Self {
+            temp,
+            neg_scale: -max_neg_logp / 255.0,
+            unigram_logp,
+            ngram_keys,
+            ngram_nlogp_q,
+            ctx_keys,
+            ctx_bo_q,
+        })
+    }
+
+    #[inline]
+    fn score_race(&self, syms: &[u8], log_pi: &[f64; 5]) -> ([f64; 5], f64) {
+        let n_syms = syms.len();
+        if n_syms <= 1 {
+            return (softmax5(*log_pi), 0.0);
+        }
+        let mut tot = [0.0f64; 5];
+        for pos in 1..n_syms {
+            let ch = syms[pos] as u32;
+            let max_m = (pos + 1).min(LM_MAX_ORDER);
+            let mut bo = [0.0f64; 5];
+            let mut hit = false;
+            for m in (2..=max_m).rev() {
+                let start = pos + 1 - m;
+                let mut acc_ctx = 0u32;
+                for &s in &syms[start..pos] {
+                    acc_ctx = acc_ctx * LM_ALPHABET_SIZE + (s as u32);
+                }
+                let ng_key = ((m as u32) << 25) | (acc_ctx * LM_ALPHABET_SIZE + ch);
+                if let Ok(idx) = self.ngram_keys.binary_search(&ng_key) {
+                    let off = idx * 5;
+                    for k in 0..5 {
+                        tot[k] += bo[k] + (self.ngram_nlogp_q[off + k] as f64) * self.neg_scale;
+                    }
+                    hit = true;
+                    break;
+                }
+                let ctx_key = (((m - 1) as u32) << 20) | acc_ctx;
+                if let Ok(cidx) = self.ctx_keys.binary_search(&ctx_key) {
+                    let coff = cidx * 5;
+                    for k in 0..5 {
+                        bo[k] += (self.ctx_bo_q[coff + k] as f64) * self.neg_scale;
+                    }
+                }
+            }
+            if !hit {
+                let uoff = (ch as usize) * 5;
+                for k in 0..5 {
+                    tot[k] += bo[k] + (self.unigram_logp[uoff + k] as f64);
+                }
+            }
+        }
+        let best_norm = max5(&tot) / ((n_syms - 1).max(1) as f64);
+        let inv_t = 1.0 / self.temp;
+        let logits = std::array::from_fn(|k| tot[k] * inv_t + log_pi[k]);
+        (softmax5(logits), best_norm)
+    }
+
+    #[inline]
+    fn score_gender(&self, syms: &[u8]) -> (f64, f64) {
+        let n_syms = syms.len();
+        if n_syms <= 1 {
+            return (0.0, 0.0);
+        }
+        let mut tot = [0.0f64; 2];
+        for pos in 1..n_syms {
+            let ch = syms[pos] as u32;
+            let max_m = (pos + 1).min(LM_MAX_ORDER);
+            let mut bo = [0.0f64; 2];
+            let mut hit = false;
+            for m in (2..=max_m).rev() {
+                let start = pos + 1 - m;
+                let mut acc_ctx = 0u32;
+                for &s in &syms[start..pos] {
+                    acc_ctx = acc_ctx * LM_ALPHABET_SIZE + (s as u32);
+                }
+                let ng_key = ((m as u32) << 25) | (acc_ctx * LM_ALPHABET_SIZE + ch);
+                if let Ok(idx) = self.ngram_keys.binary_search(&ng_key) {
+                    let off = idx * 2;
+                    tot[0] += bo[0] + (self.ngram_nlogp_q[off] as f64) * self.neg_scale;
+                    tot[1] += bo[1] + (self.ngram_nlogp_q[off + 1] as f64) * self.neg_scale;
+                    hit = true;
+                    break;
+                }
+                let ctx_key = (((m - 1) as u32) << 20) | acc_ctx;
+                if let Ok(cidx) = self.ctx_keys.binary_search(&ctx_key) {
+                    let coff = cidx * 2;
+                    bo[0] += (self.ctx_bo_q[coff] as f64) * self.neg_scale;
+                    bo[1] += (self.ctx_bo_q[coff + 1] as f64) * self.neg_scale;
+                }
+            }
+            if !hit {
+                let uoff = (ch as usize) * 2;
+                tot[0] += bo[0] + (self.unigram_logp[uoff] as f64);
+                tot[1] += bo[1] + (self.unigram_logp[uoff + 1] as f64);
+            }
+        }
+        let best_norm = tot[0].max(tot[1]) / ((n_syms - 1).max(1) as f64);
+        ((tot[0] - tot[1]) / self.temp, best_norm)
     }
 }
 
@@ -410,6 +712,21 @@ fn softmax5(logits: [f64; 5]) -> [f64; 5] {
 }
 
 #[inline]
+fn blend_oov_race(p_morph: &[f64; 5], p_lm: &[f64; 5], w_lm: f64) -> [f64; 5] {
+    if w_lm <= 0.0 {
+        return *p_morph;
+    }
+    if w_lm >= 1.0 {
+        return *p_lm;
+    }
+    let w_m = 1.0 - w_lm;
+    let logits = std::array::from_fn(|r| {
+        w_m * p_morph[r].max(1e-7).ln() + w_lm * p_lm[r].max(1e-7).ln()
+    });
+    softmax5(logits)
+}
+
+#[inline]
 fn sigmoid(z: f64) -> f64 {
     if z >= 0.0 {
         1.0 / (1.0 + (-z).exp())
@@ -435,6 +752,27 @@ fn entropy5(probs: &[f64; 5]) -> f64 {
 }
 
 #[inline]
+fn bin_entropy(p: f64) -> f64 {
+    let pc = p.clamp(1e-9, 1.0 - 1e-9);
+    -(pc * pc.ln() + (1.0 - pc) * (1.0 - pc).ln())
+}
+
+#[inline]
+fn top1_margin5(probs: &[f64; 5]) -> (f64, f64) {
+    let mut m1 = -1.0f64;
+    let mut m2 = -1.0f64;
+    for &p in probs {
+        if p >= m1 {
+            m2 = m1;
+            m1 = p;
+        } else if p > m2 {
+            m2 = p;
+        }
+    }
+    (m1, (m1 - m2).max(0.0))
+}
+
+#[inline]
 fn js_div5(p: &[f64; 5], q: &[f64; 5]) -> f64 {
     let mut js = 0.0f64;
     for i in 0..5 {
@@ -457,24 +795,82 @@ fn max5(a: &[f64; 5]) -> f64 {
     a.iter().copied().fold(a[0], f64::max)
 }
 
+#[inline]
+fn race_regime_index(has_f: bool, has_l: bool, lex_hit_f: f64, lex_hit_l: f64) -> usize {
+    if has_f && has_l {
+        let hf = lex_hit_f > 0.5;
+        let hl = lex_hit_l > 0.5;
+        if hf && hl {
+            0
+        } else if hf || hl {
+            1
+        } else {
+            2
+        }
+    } else if has_l {
+        if lex_hit_l > 0.5 { 3 } else { 4 }
+    } else if lex_hit_f > 0.5 {
+        5
+    } else {
+        6
+    }
+}
+
+#[inline]
+fn gender_regime_index(has_l: bool, lex_hit_g: f64) -> usize {
+    let hg = lex_hit_g > 0.5;
+    if has_l {
+        if hg { 0 } else { 1 }
+    } else if hg {
+        2
+    } else {
+        3
+    }
+}
+
+struct InferScratch {
+    sparse: SparseScratch,
+    sparse_buf: Vec<(usize, f64)>,
+    sym_buf: Vec<u8>,
+    cat_buf: Vec<u8>,
+}
+
+impl InferScratch {
+    fn new() -> Self {
+        Self {
+            sparse: SparseScratch::new(),
+            sparse_buf: Vec::with_capacity(256),
+            sym_buf: Vec::with_capacity(48),
+            cat_buf: Vec::with_capacity(48),
+        }
+    }
+}
+
 pub struct InferenceEngine {
     pi_model: [f64; 5],
     log_pi: [f64; 5],
     kappa_rf: f64,
     kappa_rl: f64,
     kappa_gf: f64,
+    lm_mix: [f64; 3],
     lex_rf: RaceLexicon,
     lex_rl: RaceLexicon,
     lex_gf: GenderLexicon,
     morph_rf: QuantizedMorphRace,
     morph_rl: QuantizedMorphRace,
     morph_gf: QuantizedMorphGender,
-    gbdt_race: CompactGbdt,
-    gbdt_gender: CompactGbdt,
-    race_temps: [f64; 3],
-    race_biases: [[f64; 5]; 3],
-    gender_temps: [f64; 2],
-    gender_biases: [f64; 2],
+    lm_rf: QuantizedCharNgramLm,
+    lm_rl: QuantizedCharNgramLm,
+    lm_gf: QuantizedCharNgramLm,
+    gbdt_race_fl: CompactGbdt,
+    gbdt_race_last: CompactGbdt,
+    gbdt_race_first: CompactGbdt,
+    gbdt_gender_fl: CompactGbdt,
+    gbdt_gender_first: CompactGbdt,
+    race_temps: [f64; RACE_REGIMES],
+    race_biases: [[f64; 5]; RACE_REGIMES],
+    gender_temps: [f64; GENDER_REGIMES],
+    gender_biases: [f64; GENDER_REGIMES],
 }
 
 impl InferenceEngine {
@@ -527,22 +923,39 @@ impl InferenceEngine {
         let morph_rl = QuantizedMorphRace::parse(&mut r)?;
         let morph_gf = QuantizedMorphGender::parse(&mut r)?;
 
-        let gbdt_race = CompactGbdt::parse(&mut r, 5)?;
-        let gbdt_gender = CompactGbdt::parse(&mut r, 1)?;
-
-        let race_temps = [
+        let lm_mix = [
             r.read_f32()? as f64,
             r.read_f32()? as f64,
             r.read_f32()? as f64,
         ];
-        let mut race_biases = [[0.0f64; 5]; 3];
+        let lm_rf = QuantizedCharNgramLm::parse(&mut r, 5)?;
+        let lm_rl = QuantizedCharNgramLm::parse(&mut r, 5)?;
+        let lm_gf = QuantizedCharNgramLm::parse(&mut r, 2)?;
+
+        let gbdt_race_fl = CompactGbdt::parse(&mut r, 5)?;
+        let gbdt_race_last = CompactGbdt::parse(&mut r, 5)?;
+        let gbdt_race_first = CompactGbdt::parse(&mut r, 5)?;
+        let gbdt_gender_fl = CompactGbdt::parse(&mut r, 1)?;
+        let gbdt_gender_first = CompactGbdt::parse(&mut r, 1)?;
+
+        let mut race_temps = [0.0f64; RACE_REGIMES];
+        for t in &mut race_temps {
+            *t = r.read_f32()? as f64;
+        }
+        let mut race_biases = [[0.0f64; 5]; RACE_REGIMES];
         for mode in &mut race_biases {
             for c in mode.iter_mut() {
                 *c = r.read_f32()? as f64;
             }
         }
-        let gender_temps = [r.read_f32()? as f64, r.read_f32()? as f64];
-        let gender_biases = [r.read_f32()? as f64, r.read_f32()? as f64];
+        let mut gender_temps = [0.0f64; GENDER_REGIMES];
+        for t in &mut gender_temps {
+            *t = r.read_f32()? as f64;
+        }
+        let mut gender_biases = [0.0f64; GENDER_REGIMES];
+        for b in &mut gender_biases {
+            *b = r.read_f32()? as f64;
+        }
 
         if r.pos != raw.len() {
             return Err(format!("trailing {} bytes in N2DCML01 payload", raw.len() - r.pos));
@@ -554,14 +967,21 @@ impl InferenceEngine {
             kappa_rf,
             kappa_rl,
             kappa_gf,
+            lm_mix,
             lex_rf,
             lex_rl,
             lex_gf,
             morph_rf,
             morph_rl,
             morph_gf,
-            gbdt_race,
-            gbdt_gender,
+            lm_rf,
+            lm_rl,
+            lm_gf,
+            gbdt_race_fl,
+            gbdt_race_last,
+            gbdt_race_first,
+            gbdt_gender_fl,
+            gbdt_gender_first,
             race_temps,
             race_biases,
             gender_temps,
@@ -569,12 +989,11 @@ impl InferenceEngine {
         })
     }
 
-    pub fn infer_one_with_scratch(
+    fn infer_one_with_scratch(
         &self,
         first_norm: &str,
         last_norm: &str,
-        scratch: &mut SparseScratch,
-        sparse_buf: &mut Vec<(usize, f64)>,
+        sc: &mut InferScratch,
         need_gender: bool,
         need_race: bool,
     ) -> (GenderPrediction, RacePrediction) {
@@ -594,72 +1013,148 @@ impl InferenceEngine {
         }
 
         // Stage 1: First name
-        let (p_f, p_morph_f, lex_hit_f, log_cnt_f, pinyin_f, logit_morph_g, logit_g_base, lex_hit_g, log_cnt_g) =
-            if has_f {
-                let fh = hash64(first_norm.as_bytes());
-                let dense_f = extract_dense_name_features(first_norm);
-                scratch.extract_into(first_norm, self.morph_rf.num_buckets, sparse_buf);
+        let (
+            p_f,
+            p_morph_f,
+            p_lm_f,
+            p_oov_f,
+            ll_norm_f,
+            lex_hit_f,
+            log_cnt_f,
+            mt_f,
+            dense_f,
+            logit_morph_g,
+            logit_lm_g,
+            ll_norm_g,
+            logit_g_base,
+            lex_hit_g,
+            log_cnt_g,
+            mt_g,
+        ) = if has_f {
+            let dense_f = extract_dense_name_features(first_norm);
+            sc.sparse
+                .extract_into(first_norm, self.morph_rf.num_buckets, &mut sc.sparse_buf);
+            encode_lm_symbols(first_norm, &mut sc.sym_buf);
 
-                let p_morph_f = self.morph_rf.predict_probs(sparse_buf, &dense_f);
-                let (p_f, lex_hit_f, log_cnt_f) = match self.lex_rf.lookup(fh) {
-                    Some((p_lex, cnt)) => {
-                        let a = cnt / (cnt + self.kappa_rf);
-                        let mut b = [0.0f64; 5];
-                        for c in 0..5 {
-                            b[c] = a * p_lex[c] + (1.0 - a) * p_morph_f[c];
-                        }
-                        (b, 1.0, cnt.ln_1p())
-                    }
-                    None => (p_morph_f, 0.0, 0.0),
-                };
+            let p_morph_f = self.morph_rf.predict_probs(&sc.sparse_buf, &dense_f);
+            let (p_lm_f, ll_norm_f) = self.lm_rf.score_race(&sc.sym_buf, &self.log_pi);
+            let p_oov_f = blend_oov_race(&p_morph_f, &p_lm_f, self.lm_mix[0]);
 
-                let (lmg, lgb, lhg, lcg) = if need_gender {
-                    if self.morph_gf.num_buckets != self.morph_rf.num_buckets {
-                        scratch.extract_into(first_norm, self.morph_gf.num_buckets, sparse_buf);
-                    }
-                    let lmg = self.morph_gf.predict_logit(sparse_buf, &dense_f);
-                    let pmg = sigmoid(lmg);
-                    let (pg, lhg, lcg) = match self.lex_gf.lookup(fh) {
-                        Some((pf_lex, cnt_g)) => {
-                            let ag = cnt_g / (cnt_g + self.kappa_gf);
-                            (ag * pf_lex + (1.0 - ag) * pmg, 1.0, cnt_g.ln_1p())
-                        }
-                        None => (pmg, 0.0, 0.0),
-                    };
-                    (lmg, logit(pg), lhg, lcg)
-                } else {
-                    (0.0, 0.0, 0.0, 0.0)
-                };
-
-                (p_f, p_morph_f, lex_hit_f, log_cnt_f, dense_f[65], lmg, lgb, lhg, lcg)
-            } else {
-                (self.pi_model, self.pi_model, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-            };
-
-        // Stage 1: Last name
-        let (p_l, p_morph_l, lex_hit_l, log_cnt_l, pinyin_l) = if has_l {
-            let lh = hash64(last_norm.as_bytes());
-            let dense_l = extract_dense_name_features(last_norm);
-            scratch.extract_into(last_norm, self.morph_rl.num_buckets, sparse_buf);
-
-            let p_morph_l = self.morph_rl.predict_probs(sparse_buf, &dense_l);
-            let (p_l, lex_hit_l, log_cnt_l) = match self.lex_rl.lookup(lh) {
-                Some((p_lex, cnt)) => {
-                    let a = cnt / (cnt + self.kappa_rl);
+            let (p_f, lex_hit_f, log_cnt_f, mt_f) = match self.lex_rf.lookup_compositional(
+                first_norm,
+                self.kappa_rf,
+                &self.pi_model,
+                &mut sc.cat_buf,
+            ) {
+                Some((p_lex, cnt, mt)) => {
+                    let a = cnt / (cnt + self.kappa_rf);
                     let mut b = [0.0f64; 5];
                     for c in 0..5 {
-                        b[c] = a * p_lex[c] + (1.0 - a) * p_morph_l[c];
+                        b[c] = a * p_lex[c] + (1.0 - a) * p_oov_f[c];
                     }
-                    (b, 1.0, cnt.ln_1p())
+                    (b, 1.0, cnt.ln_1p(), mt)
                 }
-                None => (p_morph_l, 0.0, 0.0),
+                None => (p_oov_f, 0.0, 0.0, 0.0),
             };
-            (p_l, p_morph_l, lex_hit_l, log_cnt_l, dense_l[65])
+
+            let (lmg, llmg, llng, lgb, lhg, lcg, mtg) = if need_gender {
+                if self.morph_gf.num_buckets != self.morph_rf.num_buckets {
+                    sc.sparse
+                        .extract_into(first_norm, self.morph_gf.num_buckets, &mut sc.sparse_buf);
+                }
+                let lmg = self.morph_gf.predict_logit(&sc.sparse_buf, &dense_f);
+                let (llmg, llng) = self.lm_gf.score_gender(&sc.sym_buf);
+                let loov = (1.0 - self.lm_mix[2]) * lmg + self.lm_mix[2] * llmg;
+                let poov = sigmoid(loov);
+                let (pg, lhg, lcg, mtg) =
+                    match self
+                        .lex_gf
+                        .lookup_compositional(first_norm, self.kappa_gf, &mut sc.cat_buf)
+                    {
+                        Some((pf_lex, cnt_g, mt)) => {
+                            let ag = cnt_g / (cnt_g + self.kappa_gf);
+                            (ag * pf_lex + (1.0 - ag) * poov, 1.0, cnt_g.ln_1p(), mt)
+                        }
+                        None => (poov, 0.0, 0.0, 0.0),
+                    };
+                (lmg, llmg, llng, logit(pg), lhg, lcg, mtg)
+            } else {
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            };
+
+            (
+                p_f, p_morph_f, p_lm_f, p_oov_f, ll_norm_f, lex_hit_f, log_cnt_f, mt_f, dense_f,
+                lmg, llmg, llng, lgb, lhg, lcg, mtg,
+            )
         } else {
-            (self.pi_model, self.pi_model, 0.0, 0.0, 0.0)
+            (
+                self.pi_model,
+                self.pi_model,
+                self.pi_model,
+                self.pi_model,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                [0.0f64; DENSE_NAME_DIM],
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            )
         };
 
-        // Stage 2: Race Residual GBDT + Mode Calibration
+        // Stage 1: Last name
+        let (p_l, p_morph_l, p_lm_l, p_oov_l, ll_norm_l, lex_hit_l, log_cnt_l, mt_l, pinyin_l, mora_l) =
+            if has_l {
+                let dense_l = extract_dense_name_features(last_norm);
+                sc.sparse
+                    .extract_into(last_norm, self.morph_rl.num_buckets, &mut sc.sparse_buf);
+                encode_lm_symbols(last_norm, &mut sc.sym_buf);
+
+                let p_morph_l = self.morph_rl.predict_probs(&sc.sparse_buf, &dense_l);
+                let (p_lm_l, ll_norm_l) = self.lm_rl.score_race(&sc.sym_buf, &self.log_pi);
+                let p_oov_l = blend_oov_race(&p_morph_l, &p_lm_l, self.lm_mix[1]);
+
+                let (p_l, lex_hit_l, log_cnt_l, mt_l) = match self.lex_rl.lookup_compositional(
+                    last_norm,
+                    self.kappa_rl,
+                    &self.pi_model,
+                    &mut sc.cat_buf,
+                ) {
+                    Some((p_lex, cnt, mt)) => {
+                        let a = cnt / (cnt + self.kappa_rl);
+                        let mut b = [0.0f64; 5];
+                        for c in 0..5 {
+                            b[c] = a * p_lex[c] + (1.0 - a) * p_oov_l[c];
+                        }
+                        (b, 1.0, cnt.ln_1p(), mt)
+                    }
+                    None => (p_oov_l, 0.0, 0.0, 0.0),
+                };
+                (
+                    p_l, p_morph_l, p_lm_l, p_oov_l, ll_norm_l, lex_hit_l, log_cnt_l, mt_l,
+                    dense_l[65], dense_l[66],
+                )
+            } else {
+                (
+                    self.pi_model,
+                    self.pi_model,
+                    self.pi_model,
+                    self.pi_model,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                )
+            };
+
+        // Stage 2: Race Mode-Decoupled Residual GBDT + Regime Calibration
         let race_pred = if need_race {
             let lp_f = p_f.map(|v| v.max(1e-6).ln());
             let lp_l = p_l.map(|v| v.max(1e-6).ln());
@@ -671,6 +1166,9 @@ impl InferenceEngine {
                 lp_f
             };
             let nb_prob = softmax5(base);
+            let (max_pf, marg_pf) = top1_margin5(&p_f);
+            let (max_pl, marg_pl) = top1_margin5(&p_l);
+            let (max_nb, marg_nb) = top1_margin5(&nb_prob);
 
             let mut l1 = 0.0f64;
             let mut dot = 0.0f64;
@@ -678,6 +1176,23 @@ impl InferenceEngine {
                 l1 += (p_f[c] - p_l[c]).abs();
                 dot += p_f[c] * p_l[c];
             }
+
+            let nt_f = if has_f {
+                first_norm
+                    .split(|c: char| c == ' ' || c == '-')
+                    .filter(|t| !t.is_empty())
+                    .count()
+            } else {
+                0
+            };
+            let nt_l = if has_l {
+                last_norm
+                    .split(|c: char| c == ' ' || c == '-')
+                    .filter(|t| !t.is_empty())
+                    .count()
+            } else {
+                0
+            };
 
             let mut x = [0.0f32; META_RACE_DIM];
             x[0] = if has_f { 1.0 } else { 0.0 };
@@ -688,40 +1203,71 @@ impl InferenceEngine {
                 x[12 + c] = nb_prob[c] as f32;
                 x[17 + c] = p_morph_f[c] as f32;
                 x[22 + c] = p_morph_l[c] as f32;
+                x[27 + c] = p_lm_f[c] as f32;
+                x[32 + c] = p_lm_l[c] as f32;
+                x[37 + c] = (lp_f[c] - self.log_pi[c]) as f32;
+                x[42 + c] = (lp_l[c] - self.log_pi[c]) as f32;
             }
-            x[27] = lex_hit_f as f32;
-            x[28] = (log_cnt_f / 12.0) as f32;
-            x[29] = lex_hit_l as f32;
-            x[30] = (log_cnt_l / 12.0) as f32;
-            x[31] = entropy5(&p_f) as f32;
-            x[32] = entropy5(&p_l) as f32;
-            x[33] = max5(&p_f) as f32;
-            x[34] = max5(&p_l) as f32;
-            x[35] = js_div5(&p_f, &p_l) as f32;
-            x[36] = l1 as f32;
-            x[37] = dot as f32;
+            x[47] = lex_hit_f as f32;
+            x[48] = (log_cnt_f / 12.0) as f32;
+            x[49] = (mt_f / 3.0) as f32;
+            x[50] = lex_hit_l as f32;
+            x[51] = (log_cnt_l / 12.0) as f32;
+            x[52] = (mt_l / 3.0) as f32;
+            x[53] = ll_norm_f as f32;
+            x[54] = ll_norm_l as f32;
+            x[55] = entropy5(&p_f) as f32;
+            x[56] = entropy5(&p_l) as f32;
+            x[57] = entropy5(&nb_prob) as f32;
+            x[58] = entropy5(&p_morph_f) as f32;
+            x[59] = entropy5(&p_morph_l) as f32;
+            x[60] = entropy5(&p_lm_f) as f32;
+            x[61] = entropy5(&p_lm_l) as f32;
+            x[62] = max_pf as f32;
+            x[63] = marg_pf as f32;
+            x[64] = max_pl as f32;
+            x[65] = marg_pl as f32;
+            x[66] = max_nb as f32;
+            x[67] = marg_nb as f32;
+            x[68] = js_div5(&p_f, &p_l) as f32;
+            x[69] = l1 as f32;
+            x[70] = dot as f32;
+            x[71] = js_div5(&p_morph_f, &p_lm_f) as f32;
+            x[72] = js_div5(&p_morph_l, &p_lm_l) as f32;
+            x[73] = js_div5(&p_f, &p_oov_f) as f32;
+            x[74] = js_div5(&p_l, &p_oov_l) as f32;
 
-            let mut k = 38;
+            let mut k = 75;
             for i in 0..5 {
                 for j in 0..5 {
                     x[k] = (p_f[i] * p_l[j]) as f32;
                     k += 1;
                 }
             }
-            x[63] = ((first_norm.len() as f64) / 12.0).min(2.0) as f32;
-            x[64] = ((last_norm.len() as f64) / 12.0).min(2.0) as f32;
-            x[65] = if last_norm.contains(' ') { 1.0 } else { 0.0 };
-            x[66] = if last_norm.contains('-') { 1.0 } else { 0.0 };
-            x[67] = if first_norm.contains('\'') { 1.0 } else { 0.0 };
-            x[68] = if last_norm.contains('\'') { 1.0 } else { 0.0 };
-            x[69] = max5(&nb_prob) as f32;
-            x[70] = pinyin_f as f32;
-            x[71] = pinyin_l as f32;
+            x[100] = ((first_norm.len() as f64) / 12.0).min(2.0) as f32;
+            x[101] = ((last_norm.len() as f64) / 12.0).min(2.0) as f32;
+            x[102] = ((nt_f as f64) / 3.0).min(2.0) as f32;
+            x[103] = ((nt_l as f64) / 3.0).min(2.0) as f32;
+            x[104] = if last_norm.contains(' ') { 1.0 } else { 0.0 };
+            x[105] = if last_norm.contains('-') { 1.0 } else { 0.0 };
+            x[106] = if first_norm.contains('\'') { 1.0 } else { 0.0 };
+            x[107] = if last_norm.contains('\'') { 1.0 } else { 0.0 };
+            x[108] = dense_f[65] as f32;
+            x[109] = pinyin_l as f32;
+            x[110] = dense_f[66] as f32;
+            x[111] = mora_l as f32;
 
-            let delta = self.gbdt_race.predict_delta_race(&x);
-            let mode_r = if has_f && has_l { 0 } else if has_l { 1 } else { 2 };
-            let inv_t = 1.0 / self.race_temps[mode_r];
-            let b_r = self.race_biases[mode_r];
+            let gbdt_r = if has_f && has_l {
+                &self.gbdt_race_fl
+            } else if has_l {
+                &self.gbdt_race_last
+            } else {
+                &self.gbdt_race_first
+            };
+            let delta = gbdt_r.predict_delta_race(&x);
+            let reg_r = race_regime_index(has_f, has_l, lex_hit_f, lex_hit_l);
+            let inv_t = 1.0 / self.race_temps[reg_r];
+            let b_r = self.race_biases[reg_r];
             let final_logits = std::array::from_fn(|c| (base[c] + delta[c]) * inv_t + b_r[c]);
             RacePrediction {
                 probs: softmax5(final_logits).map(|v| v as f32),
@@ -730,7 +1276,7 @@ impl InferenceEngine {
             RacePrediction::default()
         };
 
-        // Stage 2: Gender Residual GBDT + Mode Calibration
+        // Stage 2: Gender Mode-Decoupled Residual GBDT + Regime Calibration
         let gender_pred = if !need_gender {
             GenderPrediction::default()
         } else if !has_f {
@@ -744,26 +1290,53 @@ impl InferenceEngine {
             x[0] = logit_g_base as f32;
             x[1] = logit_g_base.abs() as f32;
             x[2] = logit_morph_g as f32;
-            x[3] = lex_hit_g as f32;
-            x[4] = (log_cnt_g / 12.0) as f32;
-            x[5] = if has_l { 1.0 } else { 0.0 };
+            x[3] = logit_lm_g as f32;
+            x[4] = (logit_g_base - logit_morph_g) as f32;
+            x[5] = (logit_morph_g - logit_lm_g) as f32;
+            x[6] = lex_hit_g as f32;
+            x[7] = (log_cnt_g / 12.0) as f32;
+            x[8] = (mt_g / 3.0) as f32;
+            x[9] = ll_norm_g as f32;
+            x[10] = if has_l { 1.0 } else { 0.0 };
             for c in 0..5 {
-                x[6 + c] = p_l[c] as f32;
-                x[11 + c] = p_f[c] as f32;
+                x[11 + c] = p_l[c] as f32;
+                x[16 + c] = p_f[c] as f32;
+                x[21 + c] = (p_l[c].max(1e-6).ln() - self.log_pi[c]) as f32;
+                x[26 + c] = p_morph_l[c] as f32;
             }
-            x[16] = ((first_norm.len() as f64) / 12.0).min(2.0) as f32;
-            x[17] = ((last_norm.len() as f64) / 12.0).min(2.0) as f32;
-            const G_ENDS: [u8; 12] = *b"aeiouynlrths";
+            x[31] = entropy5(&p_f) as f32;
+            x[32] = entropy5(&p_l) as f32;
+            x[33] = js_div5(&p_f, &p_l) as f32;
+            x[34] = (log_cnt_l / 12.0) as f32;
+            x[35] = lex_hit_l as f32;
+            x[36] = ((first_norm.len() as f64) / 12.0).min(2.0) as f32;
+            x[37] = ((last_norm.len() as f64) / 12.0).min(2.0) as f32;
+            x[38] = dense_f[5] as f32;
+            x[39] = dense_f[67] as f32;
+            x[40] = dense_f[11] as f32;
+            x[41] = dense_f[65] as f32;
+            x[42] = dense_f[66] as f32;
+            x[43] = pinyin_l as f32;
+            const G_ENDS: [u8; 10] = *b"aeiuyonlrs";
             for (i, &ec) in G_ENDS.iter().enumerate() {
-                x[18 + i] = if last_ch == ec { 1.0 } else { 0.0 };
+                x[44 + i] = if last_ch == ec { 1.0 } else { 0.0 };
             }
-            x[30] = if first_norm.contains('-') { 1.0 } else { 0.0 };
-            x[31] = if first_norm.contains('\'') { 1.0 } else { 0.0 };
+            x[54] = if first_norm.contains('-') { 1.0 } else { 0.0 };
+            x[55] = if first_norm.contains(' ') || first_norm.contains('\'') {
+                1.0
+            } else {
+                0.0
+            };
 
-            let delta_g = self.gbdt_gender.predict_delta_gender(&x);
-            let mode_g = if has_l { 0 } else { 1 };
+            let gbdt_g = if has_l {
+                &self.gbdt_gender_fl
+            } else {
+                &self.gbdt_gender_first
+            };
+            let delta_g = gbdt_g.predict_delta_gender(&x);
+            let reg_g = gender_regime_index(has_l, lex_hit_g);
             let pf = sigmoid(
-                (logit_g_base + delta_g) / self.gender_temps[mode_g] + self.gender_biases[mode_g],
+                (logit_g_base + delta_g) / self.gender_temps[reg_g] + self.gender_biases[reg_g],
             );
             GenderPrediction {
                 prob_female: pf as f32,
@@ -776,9 +1349,8 @@ impl InferenceEngine {
 
     #[inline]
     pub fn infer_one(&self, first_norm: &str, last_norm: &str) -> (GenderPrediction, RacePrediction) {
-        let mut scratch = SparseScratch::new();
-        let mut sparse_buf = Vec::with_capacity(256);
-        self.infer_one_with_scratch(first_norm, last_norm, &mut scratch, &mut sparse_buf, true, true)
+        let mut sc = InferScratch::new();
+        self.infer_one_with_scratch(first_norm, last_norm, &mut sc, true, true)
     }
 }
 
@@ -803,67 +1375,58 @@ pub fn predict_both_one(first: &str, last: &str) -> (GenderPrediction, RacePredi
 
 #[inline]
 pub fn predict_gender_one(first: &str, last: Option<&str>) -> GenderPrediction {
-    let mut scratch = SparseScratch::new();
-    let mut sparse_buf = Vec::with_capacity(256);
+    let mut sc = InferScratch::new();
     global_engine()
-        .infer_one_with_scratch(first, last.unwrap_or(""), &mut scratch, &mut sparse_buf, true, false)
+        .infer_one_with_scratch(first, last.unwrap_or(""), &mut sc, true, false)
         .0
 }
 
 #[inline]
 pub fn predict_race_one(first: &str, last: &str) -> RacePrediction {
-    let mut scratch = SparseScratch::new();
-    let mut sparse_buf = Vec::with_capacity(256);
+    let mut sc = InferScratch::new();
     global_engine()
-        .infer_one_with_scratch(first, last, &mut scratch, &mut sparse_buf, false, true)
+        .infer_one_with_scratch(first, last, &mut sc, false, true)
         .1
 }
 
 fn map_batch<T: Sync, R: Send>(
     items: &[T],
-    f: impl Fn(&InferenceEngine, &T, &mut SparseScratch, &mut Vec<(usize, f64)>) -> R + Sync,
+    f: impl Fn(&InferenceEngine, &T, &mut InferScratch) -> R + Sync,
 ) -> Vec<R> {
     let engine = global_engine();
     if items.len() >= PAR_THRESHOLD {
         items
             .par_iter()
-            .map_init(
-                || (SparseScratch::new(), Vec::with_capacity(256)),
-                |(sc, buf), item| f(engine, item, sc, buf),
-            )
+            .map_init(InferScratch::new, |sc, item| f(engine, item, sc))
             .collect()
     } else {
-        let mut sc = SparseScratch::new();
-        let mut buf = Vec::with_capacity(256);
-        items
-            .iter()
-            .map(|item| f(engine, item, &mut sc, &mut buf))
-            .collect()
+        let mut sc = InferScratch::new();
+        items.iter().map(|item| f(engine, item, &mut sc)).collect()
     }
 }
 
 pub fn predict_gender_single_batch(unique: &[String]) -> Vec<GenderPrediction> {
-    map_batch(unique, |e, first, sc, buf| {
-        e.infer_one_with_scratch(first, "", sc, buf, true, false).0
+    map_batch(unique, |e, first, sc| {
+        e.infer_one_with_scratch(first, "", sc, true, false).0
     })
 }
 
 pub fn predict_gender_pair_batch(unique: &[NamePairKey]) -> Vec<GenderPrediction> {
-    map_batch(unique, |e, p, sc, buf| {
-        e.infer_one_with_scratch(p.first(), p.last(), sc, buf, true, false)
+    map_batch(unique, |e, p, sc| {
+        e.infer_one_with_scratch(p.first(), p.last(), sc, true, false)
             .0
     })
 }
 
 pub fn predict_race_single_batch(unique: &[String]) -> Vec<RacePrediction> {
-    map_batch(unique, |e, last, sc, buf| {
-        e.infer_one_with_scratch("", last, sc, buf, false, true).1
+    map_batch(unique, |e, last, sc| {
+        e.infer_one_with_scratch("", last, sc, false, true).1
     })
 }
 
 pub fn predict_race_pair_batch(unique: &[NamePairKey]) -> Vec<RacePrediction> {
-    map_batch(unique, |e, p, sc, buf| {
-        e.infer_one_with_scratch(p.first(), p.last(), sc, buf, false, true)
+    map_batch(unique, |e, p, sc| {
+        e.infer_one_with_scratch(p.first(), p.last(), sc, false, true)
             .1
     })
 }
@@ -871,8 +1434,8 @@ pub fn predict_race_pair_batch(unique: &[NamePairKey]) -> Vec<RacePrediction> {
 pub fn predict_both_pair_batch(
     unique: &[NamePairKey],
 ) -> (Vec<GenderPrediction>, Vec<RacePrediction>) {
-    map_batch(unique, |e, p, sc, buf| {
-        e.infer_one_with_scratch(p.first(), p.last(), sc, buf, true, true)
+    map_batch(unique, |e, p, sc| {
+        e.infer_one_with_scratch(p.first(), p.last(), sc, true, true)
     })
     .into_iter()
     .unzip()

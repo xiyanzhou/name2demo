@@ -1,4 +1,12 @@
-"""Deterministic phonological, structural, and character n-gram feature extractor."""
+"""Deterministic phonological, structural, and character n-gram feature extractor.
+
+Mirrors `src/features.rs` bit-for-bit:
+- 64-bit FNV-1a + SplitMix64 hashing (`hash64`, `hash_bucket_sign`).
+- 80 dense general structural, orthographic, and phonological features.
+- Multi-scale L2-normalized (`norm = 2.5`) sparse signed-hashed features including
+  character n-grams, anchored positional n-grams, phonetic forms, CV skeletons,
+  and consonant-frame skeletons.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +20,8 @@ _FNV_OFFSET = 0xCBF29CE484222325
 _FNV_PRIME = 0x100000001B3
 
 _VOWELS = frozenset("aeiou")
+_SONORANTS = frozenset("lrmnyw")
+_FRICATIVES = frozenset("szfvhx")
 _END_CHARS = "aeiuynszrlhdtkmgvwxo"
 
 _PINYIN_ONSETS = (
@@ -24,20 +34,16 @@ _PINYIN_RIMES = frozenset({
     "ua", "uo", "uai", "ui", "uan", "un", "uang", "ue", "er",
 })
 
-_ROMANCE_PARTICLES = ("de ", "del ", "de la ", "de los ", "de las ", "la ", "da ", "di ", "du ", "le ", "san ", "santa ", "st ")
-_GERMANIC_PARTICLES = ("van ", "von ", "der ", "den ", "ter ", "ten ")
-_CELTIC_PREFIXES = ("mc", "mac", "o'", "fitz")
-_SEMITIC_PARTICLES = ("al ", "al-", "el ", "el-", "ben ", "bin ", "ibn ", "abu ")
-
 _ASPIRATES = ("bh", "dh", "gh", "jh", "kh", "chh", "ph", "th")
 _SIBILANTS = ("cz", "sz", "rz", "dz", "szcz", "sh", "zh", "ch")
-_GERMANIC_CLUSTERS = ("sch", "tz", "ck", "pf", "ff")
-_ROMANCE_CLUSTERS = ("ll", "rr", "qu", "gu", "gn", "gl", "cc", "tt", "zz")
+_OBSTRUENT_CLUSTERS = ("sch", "tz", "ck", "pf", "ff")
+_LIQUID_GEM_CLUSTERS = ("ll", "rr", "qu", "gu", "gn", "gl", "cc", "tt", "zz")
 _PRENASAL_CLUSTERS = ("gb", "kp", "nw", "nk", "mb", "nd", "ng", "kw", "gw")
 
 _JAP_FORBIDDEN = ("je", "ti", "tu", "si", "hu", "wu", "yi", "ye", "ng", "th", "ph", "wh", "qu")
 
 DENSE_NAME_DIM = 80
+LM_ALPHABET_SIZE = 29  # 0=BOS('^'), 1..26='a'..'z', 27=sep, 28=EOS('$')
 
 
 def fnv1a_64(data: bytes) -> int:
@@ -65,6 +71,37 @@ def hash64(data: bytes) -> int:
 def hash_bucket_sign(data: bytes, mask: int) -> tuple[int, float]:
     h = hash64(data)
     return h & mask, (1.0 if ((h >> 63) == 0) else -1.0)
+
+
+def encode_lm_symbols(s: str) -> list[int]:
+    """Encode normalized ASCII name into LM symbol IDs `[0 (BOS), ..., 28 (EOS)]`."""
+    out = [0]
+    for ch in s:
+        o = ord(ch)
+        if 97 <= o <= 122:
+            out.append(o - 96)
+        elif ch in (" ", "-", "'"):
+            out.append(27)
+    out.append(28)
+    return out
+
+
+def pack_lm_ngram_key(syms: Sequence[int]) -> int:
+    """Lossless collision-free u32 packing for symbol sequences of length 1..5."""
+    m = len(syms)
+    acc = 0
+    for s in syms:
+        acc = acc * LM_ALPHABET_SIZE + s
+    return (m << 25) | acc
+
+
+def pack_lm_ctx_key(syms: Sequence[int]) -> int:
+    """Lossless collision-free u32 packing for context sequences of length 1..4."""
+    k = len(syms)
+    acc = 0
+    for s in syms:
+        acc = acc * LM_ALPHABET_SIZE + s
+    return (k << 20) | acc
 
 
 def phonetic_form(s: str) -> str:
@@ -152,6 +189,16 @@ def cv_skeleton(s: str) -> str:
     return "".join(out)
 
 
+def consonant_skeleton(s: str) -> str:
+    """General consonant-root skeleton (strip vowels, collapse adjacent repeats)."""
+    out: list[str] = []
+    for ch in s:
+        if "a" <= ch <= "z" and ch not in _VOWELS:
+            if not out or out[-1] != ch:
+                out.append(ch)
+    return "".join(out)
+
+
 def _is_pinyin_syllable(tok: str) -> bool:
     for ons in _PINYIN_ONSETS:
         if tok.startswith(ons) and tok[len(ons) :] in _PINYIN_RIMES:
@@ -228,16 +275,22 @@ def extract_dense_name_features(s: str) -> list[float]:
     n_let = max(len(letters), 1)
     inv_let = 1.0 / n_let
 
-    n_vowels = n_y = n_rare = 0
-    max_cons = cur_cons = max_vow = cur_vow = doubles = syllables = vv_pairs = 0
+    n_vowels = n_y = n_rare = n_sonorants = n_fricatives = 0
+    max_cons = cur_cons = max_vow = cur_vow = doubles = syllables = vv_pairs = cv_trans = 0
     has_double_cons = 0.0
     prev_vow = False
     prev_ch = ""
     letter_counts = [0.0] * 26
 
-    for ch in letters:
+    for idx_l, ch in enumerate(letters):
         letter_counts[ord(ch) - 97] += 1.0
         is_v = ch in _VOWELS
+        if idx_l > 0 and is_v != prev_vow:
+            cv_trans += 1
+        if ch in _SONORANTS:
+            n_sonorants += 1
+        if ch in _FRICATIVES:
+            n_fricatives += 1
         if is_v:
             n_vowels += 1
             cur_vow += 1
@@ -268,6 +321,8 @@ def extract_dense_name_features(s: str) -> list[float]:
     toks = [t for t in s.replace("-", " ").split() if t]
     last_ch = letters[-1] if letters else ""
     penult_vow = 1.0 if (len(letters) >= 2 and letters[-2] in _VOWELS) else 0.0
+    init_cc = 1.0 if (len(letters) >= 2 and letters[0] not in _VOWELS and letters[1] not in _VOWELS) else 0.0
+    cv_alt_rate = cv_trans / max(len(letters) - 1, 1) if len(letters) >= 2 else 0.0
 
     feats: list[float] = [
         min(n / 12.0, 2.0),
@@ -299,14 +354,14 @@ def extract_dense_name_features(s: str) -> list[float]:
     ])
     init_prenasal = 1.0 if (n >= 4 and s[0] in ("n", "m") and s[1] not in _VOWELS and s[1] != "y" and "a" <= s[1] <= "z") else 0.0
     feats.extend([
-        1.0 if any(s.startswith(p) for p in _ROMANCE_PARTICLES) else 0.0,
-        1.0 if any(s.startswith(p) for p in _GERMANIC_PARTICLES) else 0.0,
-        1.0 if any(s.startswith(p) for p in _CELTIC_PREFIXES) else 0.0,
-        1.0 if any(s.startswith(p) for p in _SEMITIC_PARTICLES) else 0.0,
+        cv_alt_rate,
+        n_sonorants * inv_let,
+        n_fricatives * inv_let,
+        init_cc,
         min(sum(1 for cl in _ASPIRATES if cl in s) / 2.0, 1.5),
         min(sum(1 for cl in _SIBILANTS if cl in s) / 2.0, 1.5),
-        min(sum(1 for cl in _GERMANIC_CLUSTERS if cl in s) / 2.0, 1.5),
-        min(sum(1 for cl in _ROMANCE_CLUSTERS if cl in s) / 2.0, 1.5),
+        min(sum(1 for cl in _OBSTRUENT_CLUSTERS if cl in s) / 2.0, 1.5),
+        min(sum(1 for cl in _LIQUID_GEM_CLUSTERS if cl in s) / 2.0, 1.5),
         min((sum(1 for cl in _PRENASAL_CLUSTERS if cl in s) + init_prenasal) / 2.0, 1.5),
         1.0 if (("q" in s and "qu" not in s) or ("qu" in s and not s.startswith("qu"))) else 0.0,
         has_double_cons,
@@ -361,6 +416,9 @@ def extract_sparse_name_features(s: str, num_buckets: int) -> dict[int, float]:
         if tn >= 4:
             _add(ns + b"PS22:" + tb[:2] + b"_" + tb[tn - 2 :], scale * 0.9)
             _add(ns + b"PS13:" + tb[:1] + b"_" + tb[tn - 3 :], scale * 0.8)
+            # General anchored internal positional n-grams
+            _add(ns + b"I1:" + tb[1:3], scale * 0.65)
+            _add(ns + b"E1:" + tb[tn - 4 : tn - 1], scale * 0.75)
         if tn >= 5:
             _add(ns + b"PS23:" + tb[:2] + b"_" + tb[tn - 3 :], scale * 0.9)
 
@@ -384,8 +442,11 @@ def extract_sparse_name_features(s: str, num_buckets: int) -> dict[int, float]:
     if " " in s or "-" in s or "'" in s:
         raw_parts = s.replace("-", " ").replace("'", " ").split()
         if len(raw_parts) >= 2:
-            _add(b"T0:" + raw_parts[0].encode("ascii"), 1.2)
-            _add(b"TL:" + raw_parts[-1].encode("ascii"), 1.0)
+            p0 = raw_parts[0].encode("ascii")
+            pl = raw_parts[-1].encode("ascii")
+            _add(b"T0:" + p0, 1.2)
+            _add(b"TL:" + pl, 1.0)
+            _add(b"T0L:" + p0[:3] + b"_" + pl[:3], 0.75)
             _emit_token_grams(raw_parts[0], b"A", 0.65)
             _emit_token_grams(raw_parts[-1], b"Z", 0.85)
 
@@ -404,6 +465,21 @@ def extract_sparse_name_features(s: str, num_buckets: int) -> dict[int, float]:
                     if pn >= 5 and i == 0 and ng == pn:
                         continue
                     _add(b"PN:" + phb[i : i + ng], 0.65)
+
+    cs = consonant_skeleton(s)
+    if len(cs) >= 2:
+        csb = cs.encode("ascii")
+        csn = len(csb)
+        if csn <= 7:
+            _add(b"CSF:" + csb, 0.7)
+        for k in range(2, min(4, csn) + 1):
+            if csn >= 4 and k == csn:
+                continue
+            _add(b"CSP:" + csb[:k], 0.65)
+            _add(b"CSS:" + csb[csn - k :], 0.7)
+        if csn >= 3:
+            for i in range(csn - 2):
+                _add(b"CSN:" + csb[i : i + 3], 0.6)
 
     cv = cv_skeleton(s)
     if len(cv) >= 2:

@@ -1,15 +1,20 @@
-"""Offline linear (L-BFGS-B) and residual GBDT (LightGBM -> FlatTree) trainers."""
+"""Offline linear (L-BFGS-B), generative Witten-Bell char-LM, and residual GBDT trainers."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import lightgbm as lgb
 import numpy as np
 from scipy.optimize import minimize
 from scipy.sparse import csr_matrix
+
+from training.features import LM_ALPHABET_SIZE, encode_lm_symbols
+
+LM_MAX_ORDER = 5
+LM_POWERS = tuple(LM_ALPHABET_SIZE ** k for k in range(LM_MAX_ORDER + 1))
 
 
 def softmax_f64(logits: np.ndarray) -> np.ndarray:
@@ -154,6 +159,330 @@ def fit_sparse_dense_logreg(
 
 
 @dataclass
+class QuantizedCharNgramLM:
+    """Compact exact-key Witten-Bell variable-order character n-gram LM (orders 1..5).
+
+    All n-gram keys (`m in 2..5`) and context keys (`k in 1..4`) are packed losslessly
+    into sorted `uint32` arrays (zero hash collisions because `29^5 < 2^25`).
+    Log-probabilities `log P_wb(ch | ctx, c)` and backoff weights `log(1 - lambda(ctx, c))`
+    are stored as quantized negative log-probabilities in `[0, max_neg_logp]` (`uint8`).
+    """
+
+    num_classes: int
+    temp: float
+    max_neg_logp: float
+    unigram_logp: np.ndarray  # float32 (29, C)
+    ngram_keys: np.ndarray  # uint32 (N_ng,) sorted
+    ngram_nlogp_q: np.ndarray  # uint8 (N_ng, C)
+    ctx_keys: np.ndarray  # uint32 (N_ctx,) sorted
+    ctx_bo_q: np.ndarray  # uint8 (N_ctx, C)
+
+    def _build_dicts(self) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+        ng_d = getattr(self, "_ng_dict", None)
+        cx_d = getattr(self, "_cx_dict", None)
+        if ng_d is None or cx_d is None:
+            scale = -float(self.max_neg_logp) / 255.0
+            ng_vals = self.ngram_nlogp_q.astype(np.float64) * scale
+            cx_vals = self.ctx_bo_q.astype(np.float64) * scale
+            ng_d = {int(k): ng_vals[i] for i, k in enumerate(self.ngram_keys)}
+            cx_d = {int(k): cx_vals[i] for i, k in enumerate(self.ctx_keys)}
+            self._ng_dict = ng_d
+            self._cx_dict = cx_d
+        return ng_d, cx_d
+
+    def score_log_likelihood_one(self, name: str) -> tuple[list[float], float]:
+        """Return `(total_ll[0..C], max_per_char_ll)` matching Rust inference."""
+        c = self.num_classes
+        if not name:
+            return [0.0] * c, 0.0
+        ng_d, cx_d = self._build_dicts()
+        syms = encode_lm_symbols(name)
+        n_syms = len(syms)
+        uni = self.unigram_logp
+        tot = [0.0] * c
+
+        for pos in range(1, n_syms):
+            ch = syms[pos]
+            max_m = min(pos + 1, LM_MAX_ORDER)
+            bo = [0.0] * c
+            hit = False
+            for m in range(max_m, 1, -1):
+                start = pos - m + 1
+                acc_ctx = 0
+                for j in range(start, pos):
+                    acc_ctx = acc_ctx * LM_ALPHABET_SIZE + syms[j]
+                ng_key = (m << 25) | (acc_ctx * LM_ALPHABET_SIZE + ch)
+                row = ng_d.get(ng_key)
+                if row is not None:
+                    for k in range(c):
+                        tot[k] += bo[k] + float(row[k])
+                    hit = True
+                    break
+                ctx_key = ((m - 1) << 20) | acc_ctx
+                brow = cx_d.get(ctx_key)
+                if brow is not None:
+                    for k in range(c):
+                        bo[k] += float(brow[k])
+            if not hit:
+                urow = uni[ch]
+                for k in range(c):
+                    tot[k] += bo[k] + float(urow[k])
+
+        n_pred = max(n_syms - 1, 1)
+        best_norm = max(tot) / n_pred
+        return tot, best_norm
+
+    def score_batch(self, names: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+        n = len(names)
+        ll = np.zeros((n, self.num_classes), dtype=np.float64)
+        best_norm = np.zeros(n, dtype=np.float64)
+        for i, nm in enumerate(names):
+            t, bn = self.score_log_likelihood_one(nm)
+            ll[i] = t
+            best_norm[i] = bn
+        return ll, best_norm
+
+    def predict_race_probs_one(self, name: str, log_pi: Sequence[float]) -> tuple[list[float], float]:
+        tot, best_norm = self.score_log_likelihood_one(name)
+        inv_t = 1.0 / float(self.temp)
+        logits = [tot[k] * inv_t + float(log_pi[k]) for k in range(5)]
+        m = max(logits)
+        exps = [math.exp(z - m) for z in logits]
+        s = sum(exps)
+        return [e / s for e in exps], best_norm
+
+    def predict_gender_logit_one(self, name: str) -> tuple[float, float]:
+        tot, best_norm = self.score_log_likelihood_one(name)
+        return (tot[0] - tot[1]) / float(self.temp), best_norm
+
+
+def fit_char_ngram_lm(
+    names: Sequence[str],
+    targets: np.ndarray,
+    sample_weights: np.ndarray,
+    *,
+    max_ngrams: int = 60_000,
+    min_total_count: float = 2.0,
+    wb_discount: float = 1.5,
+    wb_tau: float = 0.25,
+    max_neg_logp: float = 12.0,
+    temp: float = 1.0,
+    verbose: bool = True,
+    name: str = "char_lm",
+) -> QuantizedCharNgramLM:
+    """Fit an interpolated Witten-Bell character n-gram LM (orders 1..5) per class.
+
+    `targets` is `(N, C)` soft probabilities (for gender, pass `(N, 2)` `[p_female, 1 - p_female]`).
+    Each class `c` maintains its own properly normalized generative LM `P(name | class=c)`,
+    completely immune to class imbalance.
+    """
+    y = np.asarray(targets, dtype=np.float64)
+    if y.ndim == 1:
+        y = np.stack([y, 1.0 - y], axis=-1)
+    c = y.shape[1]
+    w = np.asarray(sample_weights, dtype=np.float64).reshape(-1)
+
+    # Equalize total fractional mass per class so Witten-Bell interpolation weights
+    # lambda_c(ctx) are unbiased across majority and minority classes.
+    yw = y * w[:, None]
+    cls_mass = np.sum(yw, axis=0)
+    ref_mass = float(np.mean(cls_mass))
+    cls_scale = ref_mass / np.maximum(cls_mass, 1e-12)
+
+    uni = np.zeros((LM_ALPHABET_SIZE, c), dtype=np.float64)
+    # Per-order raw count maps: ng_payload -> list[float] of length c
+    order_counts: list[dict[int, list[float]]] = [{}, {}, {}, {}]  # idx 0->m=2, ..., 3->m=5
+    A = LM_ALPHABET_SIZE
+
+    for i, nm in enumerate(names):
+        if not nm:
+            continue
+        wi = float(w[i])
+        if wi <= 0.0:
+            continue
+        yi = y[i]
+        wv = [wi * float(yi[k]) * float(cls_scale[k]) for k in range(c)]
+        syms = encode_lm_symbols(nm)
+        n_s = len(syms)
+        for pos in range(1, n_s):
+            ch = syms[pos]
+            for k in range(c):
+                uni[ch, k] += wv[k]
+            payload = ch
+            mult = A
+            max_m = min(pos + 1, LM_MAX_ORDER)
+            for m in range(2, max_m + 1):
+                payload += syms[pos - m + 1] * mult
+                mult *= A
+                d_m = order_counts[m - 2]
+                row = d_m.get(payload)
+                if row is None:
+                    d_m[payload] = list(wv)
+                else:
+                    for k in range(c):
+                        row[k] += wv[k]
+
+    # Order 1: smoothed unigrams
+    uni_smooth = uni + 1e-3
+    uni_smooth[0, :] = 1e-6  # BOS never predicted
+    uni_probs = uni_smooth / np.sum(uni_smooth, axis=0, keepdims=True)
+    uni_logp = np.log(np.clip(uni_probs, 1e-9, 1.0)).astype(np.float32)
+
+    # Bottom-up recursive Witten-Bell interpolation (m = 2..5)
+    # prev_probs maps payload (order m-1) -> tuple[float, ...] of length c
+    prev_probs: dict[int, list[float]] = {ch: [float(uni_probs[ch, k]) for k in range(c)] for ch in range(A)}
+
+    all_kept_ng: list[tuple[float, int, list[float]]] = []  # (total_cnt, ng_key, probs)
+    ctx_bo_all: dict[int, list[float]] = {}  # ctx_key -> [1 - lambda_c]
+
+    for m in range(2, LM_MAX_ORDER + 1):
+        d_m = order_counts[m - 2]
+        # Group by context payload = payload // A
+        ctx_groups: dict[int, list[tuple[int, list[float]]]] = {}
+        for payload, cnts in d_m.items():
+            ctx_p = payload // A
+            grp = ctx_groups.get(ctx_p)
+            if grp is None:
+                ctx_groups[ctx_p] = [(payload, cnts)]
+            else:
+                grp.append((payload, cnts))
+
+        cur_probs: dict[int, list[float]] = {}
+        mod_lower = LM_POWERS[m - 1]
+        for ctx_p, entries in ctx_groups.items():
+            n_c = [0.0] * c
+            t_c = [0.0] * c
+            for _, cnts in entries:
+                for k in range(c):
+                    v = cnts[k]
+                    if v > 0.0:
+                        n_c[k] += v
+                        t_c[k] += 1.0 if v >= wb_tau else (v / wb_tau)
+
+            lam = [0.0] * c
+            one_m_lam = [1.0] * c
+            for k in range(c):
+                if n_c[k] > 0.0:
+                    lv = n_c[k] / (n_c[k] + wb_discount * max(t_c[k], 1e-6))
+                    lv = min(max(lv, 0.0), 1.0 - 1e-5)
+                    lam[k] = lv
+                    one_m_lam[k] = 1.0 - lv
+
+            ctx_key = ((m - 1) << 20) | ctx_p
+            ctx_bo_all[ctx_key] = one_m_lam
+
+            for payload, cnts in entries:
+                lower_p = prev_probs[payload % mod_lower]
+                p_wb = [0.0] * c
+                tot_cnt = 0.0
+                for k in range(c):
+                    tot_cnt += cnts[k]
+                    p_mle = (cnts[k] / n_c[k]) if n_c[k] > 0.0 else 0.0
+                    p_wb[k] = max(lam[k] * p_mle + one_m_lam[k] * lower_p[k], 1e-9)
+                cur_probs[payload] = p_wb
+                if tot_cnt >= min_total_count:
+                    ng_key = (m << 25) | payload
+                    all_kept_ng.append((tot_cnt, ng_key, p_wb))
+
+        prev_probs = cur_probs
+
+    # Keep top max_ngrams by total count
+    if len(all_kept_ng) > max_ngrams:
+        all_kept_ng.sort(key=lambda x: -x[0])
+        all_kept_ng = all_kept_ng[:max_ngrams]
+    all_kept_ng.sort(key=lambda x: x[1])
+
+    # Keep only contexts that have at least one kept ngram
+    kept_ctx_set: set[int] = set()
+    for _, ng_key, _ in all_kept_ng:
+        m = ng_key >> 25
+        payload = ng_key & 0x1FFFFFF
+        kept_ctx_set.add(((m - 1) << 20) | (payload // A))
+    kept_ctx_keys = sorted(kept_ctx_set)
+
+    inv_scale = 255.0 / max_neg_logp
+    n_ng = len(all_kept_ng)
+    ng_keys_arr = np.empty(n_ng, dtype=np.uint32)
+    ng_q_arr = np.empty((n_ng, c), dtype=np.uint8)
+    for i, (_, ng_key, p_wb) in enumerate(all_kept_ng):
+        ng_keys_arr[i] = ng_key
+        for k in range(c):
+            nlp = -math.log(max(p_wb[k], 1e-9))
+            q = int(round(min(max(nlp, 0.0), max_neg_logp) * inv_scale))
+            ng_q_arr[i, k] = min(max(q, 0), 255)
+
+    n_cx = len(kept_ctx_keys)
+    cx_keys_arr = np.empty(n_cx, dtype=np.uint32)
+    cx_q_arr = np.empty((n_cx, c), dtype=np.uint8)
+    for i, ctx_key in enumerate(kept_ctx_keys):
+        cx_keys_arr[i] = ctx_key
+        oml = ctx_bo_all[ctx_key]
+        for k in range(c):
+            nlp = -math.log(max(oml[k], 1e-9))
+            q = int(round(min(max(nlp, 0.0), max_neg_logp) * inv_scale))
+            cx_q_arr[i, k] = min(max(q, 0), 255)
+
+    if verbose:
+        print(f"[{name}] fitted Witten-Bell LM: ngrams={n_ng:,}, contexts={n_cx:,}, C={c}", flush=True)
+
+    return QuantizedCharNgramLM(
+        num_classes=c,
+        temp=float(np.float32(temp)),
+        max_neg_logp=float(np.float32(max_neg_logp)),
+        unigram_logp=uni_logp,
+        ngram_keys=ng_keys_arr,
+        ngram_nlogp_q=ng_q_arr,
+        ctx_keys=cx_keys_arr,
+        ctx_bo_q=cx_q_arr,
+    )
+
+
+def fit_lm_temperature(
+    ll: np.ndarray,
+    targets: np.ndarray,
+    sample_weights: np.ndarray,
+    *,
+    log_prior: np.ndarray | None = None,
+    min_temp: float = 0.4,
+    max_temp: float = 8.0,
+) -> float:
+    """Convex 1D temperature fit for generative LM logits `ll / T + log_prior`."""
+    z = np.asarray(ll, dtype=np.float64)
+    y = np.asarray(targets, dtype=np.float64)
+    w = np.asarray(sample_weights, dtype=np.float64).reshape(-1)
+    wn = w / max(float(np.sum(w)), 1e-12)
+    is_binary = y.ndim == 1
+    if is_binary:
+        diff_z = z[:, 0] - z[:, 1]
+        def _obj(vec: np.ndarray) -> tuple[float, np.ndarray]:
+            beta = float(vec[0])
+            s = beta * diff_z
+            bce = np.maximum(s, 0.0) - s * y + np.log1p(np.exp(-np.abs(s)))
+            p = sigmoid_f64(s)
+            return float(np.sum(wn * bce)), np.array([float(np.sum(wn * (p - y) * diff_z))], dtype=np.float64)
+    else:
+        lp = np.zeros(z.shape[1], dtype=np.float64) if log_prior is None else np.asarray(log_prior, dtype=np.float64)
+        def _obj(vec: np.ndarray) -> tuple[float, np.ndarray]:
+            beta = float(vec[0])
+            s = beta * z + lp[None, :]
+            lsm = log_softmax_f64(s)
+            p = np.exp(lsm)
+            loss = float(np.sum(wn * (-np.sum(y * lsm, axis=-1))))
+            grad = float(np.sum(wn[:, None] * (p - y) * z))
+            return loss, np.array([grad], dtype=np.float64)
+
+    res = minimize(
+        _obj,
+        np.array([0.5], dtype=np.float64),
+        method="L-BFGS-B",
+        jac=True,
+        bounds=[(1.0 / max_temp, 1.0 / min_temp)],
+        options={"maxiter": 60, "ftol": 1e-11},
+    )
+    return float(1.0 / float(np.clip(res.x[0], 1.0 / max_temp, 1.0 / min_temp)))
+
+
+@dataclass
 class FlatTree:
     feature: np.ndarray
     threshold: np.ndarray
@@ -225,7 +554,11 @@ def _lgb_tree_dict_to_flat(tree_struct: dict[str, Any]) -> FlatTree:
         if node.get("decision_type", "<=") != "<=":
             raise ValueError(f"Unsupported LightGBM decision_type {node.get('decision_type')!r}")
         feat_list.append(int(node["split_feature"]))
-        thr_list.append(float(np.float32(node["threshold"])))
+        thr_f64 = float(node["threshold"])
+        thr_f32 = np.float32(thr_f64)
+        if float(thr_f32) > thr_f64:
+            thr_f32 = np.nextafter(thr_f32, np.float32(-np.inf))
+        thr_list.append(float(thr_f32))
         left_list.append(0)
         right_list.append(0)
         val_list.append(0.0)
@@ -355,6 +688,16 @@ def fit_residual_gbdt(
     )
 
     best_iter = booster.best_iteration if (has_val and booster.best_iteration and booster.best_iteration > 0) else n_rounds
+    # Guard against LightGBM stopping at iter 1 with zero improvement over base margin
+    if has_val:
+        base_val_loss = _loss(bm_va, y_va, w_va_norm)
+        best_val_pred = bm_va + booster.predict(x_va, raw_score=True, num_iteration=best_iter)
+        best_val_loss = _loss(best_val_pred, y_va, w_va_norm)
+        if best_val_loss >= base_val_loss - 1e-6:
+            if verbose:
+                print(f"[{name}] 0 rounds kept (val loss {best_val_loss:.6f} >= base {base_val_loss:.6f})", flush=True)
+            return CompactGBDT(num_classes=c, learning_rate=learning_rate, trees=[])
+
     tree_infos = booster.dump_model(num_iteration=best_iter)["tree_info"]
     rounds = [[_lgb_tree_dict_to_flat(tree_infos[r * c + k]["tree_structure"]) for k in range(c)] for r in range(best_iter)]
     model = CompactGBDT(num_classes=c, learning_rate=learning_rate, trees=rounds)

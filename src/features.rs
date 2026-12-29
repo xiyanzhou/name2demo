@@ -2,10 +2,12 @@
 //!
 //! Mirrors `training/features.py` bit-for-bit:
 //! - Deterministic 64-bit FNV-1a + SplitMix64 hashing (`hash64`, `hash_bucket_sign`).
-//! - 80 dense structural, orthographic, phonological, and mora/Pinyin grammar features.
+//! - Lossless `u32` character n-gram LM symbol & key packing (`encode_lm_symbols`).
+//! - 80 dense general structural, orthographic, and phonological features.
 //! - Multi-scale L2-normalized (`norm = 2.5`) sparse signed-hashed features.
 
 pub const DENSE_NAME_DIM: usize = 80;
+pub const LM_ALPHABET_SIZE: u32 = 29;
 
 const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
@@ -41,9 +43,54 @@ pub fn hash_bucket_sign(data: &[u8], mask: usize) -> (usize, f64) {
     ((h as usize) & mask, if (h >> 63) == 0 { 1.0 } else { -1.0 })
 }
 
+/// Encode normalized ASCII name into LM symbol IDs `[0 (BOS), ..., 28 (EOS)]`.
+#[inline]
+pub fn encode_lm_symbols(s: &str, out: &mut Vec<u8>) {
+    out.clear();
+    out.push(0);
+    for b in s.bytes() {
+        if b.is_ascii_lowercase() {
+            out.push(b - b'a' + 1);
+        } else if matches!(b, b' ' | b'-' | b'\'') {
+            out.push(27);
+        }
+    }
+    out.push(28);
+}
+
+#[inline]
+pub fn pack_lm_ngram_key(syms: &[u8]) -> u32 {
+    let m = syms.len() as u32;
+    let mut acc = 0u32;
+    for &s in syms {
+        acc = acc * LM_ALPHABET_SIZE + (s as u32);
+    }
+    (m << 25) | acc
+}
+
+#[inline]
+pub fn pack_lm_ctx_key(syms: &[u8]) -> u32 {
+    let k = syms.len() as u32;
+    let mut acc = 0u32;
+    for &s in syms {
+        acc = acc * LM_ALPHABET_SIZE + (s as u32);
+    }
+    (k << 20) | acc
+}
+
 #[inline]
 fn is_vowel(b: u8) -> bool {
     matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+#[inline]
+fn is_sonorant(b: u8) -> bool {
+    matches!(b, b'l' | b'r' | b'm' | b'n' | b'y' | b'w')
+}
+
+#[inline]
+fn is_fricative(b: u8) -> bool {
+    matches!(b, b's' | b'z' | b'f' | b'v' | b'h' | b'x')
 }
 
 const END_CHARS: &[u8; 20] = b"aeiuynszrlhdtkmgvwxo";
@@ -53,18 +100,10 @@ const PINYIN_ONSETS: &[&str] = &[
     "z", "c", "s", "y", "w", "",
 ];
 
-const ROMANCE_PARTICLES: &[&str] = &[
-    "de ", "del ", "de la ", "de los ", "de las ", "la ", "da ", "di ", "du ", "le ", "san ",
-    "santa ", "st ",
-];
-const GERMANIC_PARTICLES: &[&str] = &["van ", "von ", "der ", "den ", "ter ", "ten "];
-const CELTIC_PREFIXES: &[&str] = &["mc", "mac", "o'", "fitz"];
-const SEMITIC_PARTICLES: &[&str] = &["al ", "al-", "el ", "el-", "ben ", "bin ", "ibn ", "abu "];
-
 const ASPIRATES: &[&str] = &["bh", "dh", "gh", "jh", "kh", "chh", "ph", "th"];
 const SIBILANTS: &[&str] = &["cz", "sz", "rz", "dz", "szcz", "sh", "zh", "ch"];
-const GERMANIC_CLUSTERS: &[&str] = &["sch", "tz", "ck", "pf", "ff"];
-const ROMANCE_CLUSTERS: &[&str] = &["ll", "rr", "qu", "gu", "gn", "gl", "cc", "tt", "zz"];
+const OBSTRUENT_CLUSTERS: &[&str] = &["sch", "tz", "ck", "pf", "ff"];
+const LIQUID_GEM_CLUSTERS: &[&str] = &["ll", "rr", "qu", "gu", "gn", "gl", "cc", "tt", "zz"];
 const PRENASAL_CLUSTERS: &[&str] = &["gb", "kp", "nw", "nk", "mb", "nd", "ng", "kw", "gw"];
 const JAP_FORBIDDEN: &[&str] = &[
     "je", "ti", "tu", "si", "hu", "wu", "yi", "ye", "ng", "th", "ph", "wh", "qu",
@@ -270,6 +309,18 @@ pub fn cv_skeleton(s: &str) -> String {
     unsafe { String::from_utf8_unchecked(out) }
 }
 
+pub fn consonant_skeleton(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_lowercase() && !is_vowel(b) {
+            if out.last().copied() != Some(b) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
 #[inline]
 fn count_matches(s: &str, patterns: &[&str]) -> f64 {
     patterns.iter().filter(|&&p| s.contains(p)).count() as f64
@@ -284,12 +335,15 @@ pub fn extract_dense_name_features(s: &str) -> [f64; DENSE_NAME_DIM] {
     let n = s.len();
     let mut n_let = 0usize;
     let mut first_letter = 0u8;
+    let mut second_letter = 0u8;
     let mut penult_letter = 0u8;
     let mut last_letter = 0u8;
 
     let mut n_vowels = 0usize;
     let mut n_y = 0usize;
     let mut n_rare = 0usize;
+    let mut n_sonorants = 0usize;
+    let mut n_fricatives = 0usize;
     let mut max_cons = 0usize;
     let mut cur_cons = 0usize;
     let mut max_vow = 0usize;
@@ -297,6 +351,7 @@ pub fn extract_dense_name_features(s: &str) -> [f64; DENSE_NAME_DIM] {
     let mut doubles = 0usize;
     let mut syllables = 0usize;
     let mut vv_pairs = 0usize;
+    let mut cv_trans = 0usize;
     let mut has_double_cons = 0.0f64;
     let mut prev_vow = false;
     let mut prev_ch = 0u8;
@@ -308,13 +363,24 @@ pub fn extract_dense_name_features(s: &str) -> [f64; DENSE_NAME_DIM] {
         }
         if n_let == 0 {
             first_letter = b;
+        } else if n_let == 1 {
+            second_letter = b;
         }
         penult_letter = last_letter;
         last_letter = b;
+        let is_v = is_vowel(b);
+        if n_let > 0 && is_v != prev_vow {
+            cv_trans += 1;
+        }
         n_let += 1;
         letter_counts[(b - b'a') as usize] += 1.0;
 
-        let is_v = is_vowel(b);
+        if is_sonorant(b) {
+            n_sonorants += 1;
+        }
+        if is_fricative(b) {
+            n_fricatives += 1;
+        }
         if is_v {
             n_vowels += 1;
             cur_vow += 1;
@@ -391,7 +457,7 @@ pub fn extract_dense_name_features(s: &str) -> [f64; DENSE_NAME_DIM] {
     feats[65] = pinyin_grammar_score(s);
     feats[66] = japanese_mora_score(s);
 
-    // 13 grammatical-particle & phonological cluster indicators (67..80)
+    // 13 general phonological class & cluster indicators (67..80)
     let init_prenasal = if n >= 4
         && matches!(sb[0], b'n' | b'm')
         && !is_vowel(sb[1])
@@ -402,14 +468,22 @@ pub fn extract_dense_name_features(s: &str) -> [f64; DENSE_NAME_DIM] {
     } else {
         0.0
     };
-    feats[67] = if ROMANCE_PARTICLES.iter().any(|&p| s.starts_with(p)) { 1.0 } else { 0.0 };
-    feats[68] = if GERMANIC_PARTICLES.iter().any(|&p| s.starts_with(p)) { 1.0 } else { 0.0 };
-    feats[69] = if CELTIC_PREFIXES.iter().any(|&p| s.starts_with(p)) { 1.0 } else { 0.0 };
-    feats[70] = if SEMITIC_PARTICLES.iter().any(|&p| s.starts_with(p)) { 1.0 } else { 0.0 };
+    feats[67] = if n_let >= 2 {
+        (cv_trans as f64) / ((n_let - 1) as f64)
+    } else {
+        0.0
+    };
+    feats[68] = (n_sonorants as f64) * inv_let;
+    feats[69] = (n_fricatives as f64) * inv_let;
+    feats[70] = if n_let >= 2 && !is_vowel(first_letter) && !is_vowel(second_letter) {
+        1.0
+    } else {
+        0.0
+    };
     feats[71] = (count_matches(s, ASPIRATES) / 2.0).min(1.5);
     feats[72] = (count_matches(s, SIBILANTS) / 2.0).min(1.5);
-    feats[73] = (count_matches(s, GERMANIC_CLUSTERS) / 2.0).min(1.5);
-    feats[74] = (count_matches(s, ROMANCE_CLUSTERS) / 2.0).min(1.5);
+    feats[73] = (count_matches(s, OBSTRUENT_CLUSTERS) / 2.0).min(1.5);
+    feats[74] = (count_matches(s, LIQUID_GEM_CLUSTERS) / 2.0).min(1.5);
     feats[75] = ((count_matches(s, PRENASAL_CLUSTERS) + init_prenasal) / 2.0).min(1.5);
     feats[76] = if (s.contains('q') && !s.contains("qu")) || (s.contains("qu") && !s.starts_with("qu")) {
         1.0
@@ -494,6 +568,8 @@ impl SparseScratch {
         if tn >= 4 {
             self.add_parts(&[ns, b"PS22:", &tb[..2], b"_", &tb[tn - 2..]], mask, scale * 0.9);
             self.add_parts(&[ns, b"PS13:", &tb[..1], b"_", &tb[tn - 3..]], mask, scale * 0.8);
+            self.add_parts(&[ns, b"I1:", &tb[1..3]], mask, scale * 0.65);
+            self.add_parts(&[ns, b"E1:", &tb[tn - 4..tn - 1]], mask, scale * 0.75);
         }
         if tn >= 5 {
             self.add_parts(&[ns, b"PS23:", &tb[..2], b"_", &tb[tn - 3..]], mask, scale * 0.9);
@@ -568,8 +644,11 @@ impl SparseScratch {
                 count += 1;
             }
             if count >= 2 {
-                self.add_parts(&[b"T0:", first_part.as_bytes()], mask, 1.2);
-                self.add_parts(&[b"TL:", last_part.as_bytes()], mask, 1.0);
+                let p0 = first_part.as_bytes();
+                let pl = last_part.as_bytes();
+                self.add_parts(&[b"T0:", p0], mask, 1.2);
+                self.add_parts(&[b"TL:", pl], mask, 1.0);
+                self.add_parts(&[b"T0L:", &p0[..p0.len().min(3)], b"_", &pl[..pl.len().min(3)]], mask, 0.75);
                 self.emit_token_grams(first_part, b"A", 0.65, mask);
                 self.emit_token_grams(last_part, b"Z", 0.85, mask);
             }
@@ -594,6 +673,26 @@ impl SparseScratch {
                         }
                         self.add_parts(&[b"PN:", &phb[i..i + ng]], mask, 0.65);
                     }
+                }
+            }
+        }
+
+        let cs = consonant_skeleton(s);
+        let csn = cs.len();
+        if csn >= 2 {
+            if csn <= 7 {
+                self.add_parts(&[b"CSF:", &cs], mask, 0.7);
+            }
+            for k in 2..=4.min(csn) {
+                if csn >= 4 && k == csn {
+                    continue;
+                }
+                self.add_parts(&[b"CSP:", &cs[..k]], mask, 0.65);
+                self.add_parts(&[b"CSS:", &cs[csn - k..]], mask, 0.7);
+            }
+            if csn >= 3 {
+                for i in 0..=(csn - 3) {
+                    self.add_parts(&[b"CSN:", &cs[i..i + 3]], mask, 0.6);
                 }
             }
         }

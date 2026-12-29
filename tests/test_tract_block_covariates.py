@@ -770,3 +770,111 @@ def test_cross_backend_parity_and_no_silent_party(
     assert reloaded["geo_level"].to_list() == ["block", "tract", "tract"]
     for i, exp in enumerate(scalar_race):
         assert reloaded["prob_black"][i] == pytest.approx(exp["prob_black"], abs=1e-4)
+
+
+def test_p12_18plus_conditioning_marginalization_and_minor_ages() -> None:
+    import zlib
+
+    # Load P12 18+ cell weights for California (state FIPS 06) and Durham County (37063)
+    p12_path = Path(__file__).resolve().parents[1] / "assets" / "geo_p12_2020.bin.zlib"
+    raw = zlib.decompress(p12_path.read_bytes())
+    _, _, n_states, n_counties = struct.unpack_from("<8sIII", raw, 0)
+
+    off = 20
+    ca_cells = None
+    for _ in range(n_states):
+        vals = struct.unpack_from("<II230H", raw, off)
+        off += 468
+        if vals[0] == 6:
+            ca_cells = vals[2:]
+    durham_cells = None
+    for _ in range(n_counties):
+        vals = struct.unpack_from("<II100H", raw, off)
+        off += 208
+        if vals[0] == 37063:
+            durham_cells = vals[2:]
+    assert ca_cells is not None and durham_cells is not None
+
+    # 1. State (CA): marginalizing adult (age_bin, sex) posteriors recovers exact 18+ state prior
+    ca_base = name2demo.predict_race(state="CA")
+    ca_base_vec = [ca_base[c] for c in RACE_PROB_COLS]
+    ca_mass18 = [
+        sum(ca_cells[r * 46 + 4 : r * 46 + 23]) + sum(ca_cells[r * 46 + 27 : r * 46 + 46])
+        for r in range(5)
+    ]
+    adult_ages_23 = [
+        18, 20, 21, 22, 25, 30, 35, 40, 45, 50, 55, 60, 62, 65, 67, 70, 75, 80, 85,
+    ]
+    marg_ca = [0.0] * 5
+    for idx, age in enumerate(adult_ages_23):
+        b = idx + 4
+        for s_idx, sex in enumerate(("M", "F")):
+            s_off = 0 if s_idx == 0 else 23
+            p_cell = sum(
+                ca_base_vec[r] * (ca_cells[r * 46 + s_off + b] / ca_mass18[r])
+                for r in range(5)
+            )
+            post = name2demo.predict_race(state="CA", age=age, sex=sex)
+            for r, c in enumerate(RACE_PROB_COLS):
+                marg_ca[r] += p_cell * post[c]
+    for r in range(5):
+        assert marg_ca[r] == pytest.approx(ca_base_vec[r], abs=3e-4)
+
+    # 2. County (Durham NC 37063): marginalizing adult (age_bin, sex) recovers exact 18+ county prior
+    dur_base = name2demo.predict_race(county="37063", state="NC")
+    dur_base_vec = [dur_base[c] for c in RACE_PROB_COLS]
+    dur_mass18 = [
+        sum(durham_cells[r * 20 + 1 : r * 20 + 10]) + sum(durham_cells[r * 20 + 11 : r * 20 + 20])
+        for r in range(5)
+    ]
+    adult_ages_10 = [20, 25, 30, 35, 45, 55, 65, 75, 85]
+    marg_dur = [0.0] * 5
+    for idx, age in enumerate(adult_ages_10):
+        b = idx + 1
+        for s_idx, sex in enumerate(("M", "F")):
+            s_off = 0 if s_idx == 0 else 10
+            p_cell = sum(
+                dur_base_vec[r] * (durham_cells[r * 20 + s_off + b] / dur_mass18[r])
+                for r in range(5)
+            )
+            post = name2demo.predict_race(county="37063", state="NC", age=age, sex=sex)
+            for r, c in enumerate(RACE_PROB_COLS):
+                marg_dur[r] += p_cell * post[c]
+    for r in range(5):
+        assert marg_dur[r] == pytest.approx(dur_base_vec[r], abs=3e-4)
+
+    # 3. Minor ages (<18) with 18+ geo produce valid probabilities with younger Hispanic shift
+    ca_child = name2demo.predict_race(state="CA", age=10, sex="F")
+    ca_elder = name2demo.predict_race(state="CA", age=75, sex="F")
+    _assert_probs_valid(ca_child)
+    _assert_probs_valid(ca_elder)
+    assert ca_child["prob_hispanic"] > ca_elder["prob_hispanic"]
+    assert ca_elder["prob_white"] > ca_child["prob_white"]
+
+    # 4. Sparse rural county with 0 Black adults (Searcy County, AR 05129) falls back cleanly
+    for kwargs in ({"age": 30, "sex": "F"}, {"age": 10, "sex": "M"}, {"sex": "F"}):
+        res = name2demo.predict_race(county="05129", state="AR", **kwargs)
+        _assert_probs_valid(res)
+
+
+def test_hierarchical_block_to_block_group_smoothing(isolated_geo_cache: Path) -> None:
+    # Block Group (pop18=500, 84% Black) containing a tiny Block (pop18=2, 100% White)
+    nc_df = pl.DataFrame(
+        {
+            "geoid": ["370630001011", "370630001011001"],
+            "white": [40, 2],
+            "black": [420, 0],
+            "hispanic": [20, 0],
+            "api": [10, 0],
+            "other": [10, 0],
+        }
+    )
+    name2demo.register_geo_table("NC", nc_df)
+
+    # Hierarchical Empirical Bayes shrinks the tiny block toward its 84%-Black Block Group
+    r_blk = name2demo.predict_race(
+        block="370630001011001", smoothing=2.0, include_geo_level=True
+    )
+    assert r_blk["geo_level"] == "block"
+    _assert_probs_valid(r_blk)
+    assert r_blk["prob_black"] > 0.35

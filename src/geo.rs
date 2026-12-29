@@ -56,6 +56,9 @@ const P12_STATE_CELLS: usize = 230;
 const P12_COUNTY_CELLS: usize = 100;
 const P12_STATE_RECORD_BYTES: usize = 8 + P12_STATE_CELLS * 2;
 const P12_COUNTY_RECORD_BYTES: usize = 8 + P12_COUNTY_CELLS * 2;
+const P12_STATE_ADULT_START: usize = 4;
+const P12_COUNTY_ADULT_START: usize = 1;
+const P12_MIN_ADULT_MASS: f64 = 0.05 * (SCALE_U16 as f64);
 const P12_EPS: f64 = 1e-4;
 
 const SCALE_U16: u16 = 65_535;
@@ -148,25 +151,32 @@ impl GeoRecord {
         ]
     }
 
-    /// Empirical-Bayes Dirichlet-smoothed probabilities `(pop * p_raw + alpha * pi_us18) / (pop + alpha)`.
+    /// Empirical-Bayes Dirichlet-smoothed probabilities toward a caller-provided parent prior:
+    /// `(pop * p_raw + alpha * parent_prior) / (pop + alpha)`.
     #[inline]
-    pub fn smoothed_probs(&self, alpha: f64) -> [f64; 5] {
+    pub fn smoothed_probs_with_prior(&self, alpha: f64, parent_prior: &[f64; 5]) -> [f64; 5] {
         if alpha.is_nan() || alpha <= 0.0 {
             return self.raw_probs_f64();
         }
         if alpha.is_infinite() {
-            return PI_US_18PLUS;
+            return *parent_prior;
         }
         let pop = self.pop18 as f64;
         let denom = pop + alpha;
         let scale = pop * INV_SCALE_U16;
         [
-            (scale * (self.q[0] as f64) + alpha * PI_US_18PLUS[0]) / denom,
-            (scale * (self.q[1] as f64) + alpha * PI_US_18PLUS[1]) / denom,
-            (scale * (self.q[2] as f64) + alpha * PI_US_18PLUS[2]) / denom,
-            (scale * (self.q[3] as f64) + alpha * PI_US_18PLUS[3]) / denom,
-            (scale * (self.q[4] as f64) + alpha * PI_US_18PLUS[4]) / denom,
+            (scale * (self.q[0] as f64) + alpha * parent_prior[0]) / denom,
+            (scale * (self.q[1] as f64) + alpha * parent_prior[1]) / denom,
+            (scale * (self.q[2] as f64) + alpha * parent_prior[2]) / denom,
+            (scale * (self.q[3] as f64) + alpha * parent_prior[3]) / denom,
+            (scale * (self.q[4] as f64) + alpha * parent_prior[4]) / denom,
         ]
+    }
+
+    /// Empirical-Bayes Dirichlet-smoothed probabilities `(pop * p_raw + alpha * pi_us18) / (pop + alpha)`.
+    #[inline]
+    pub fn smoothed_probs(&self, alpha: f64) -> [f64; 5] {
+        self.smoothed_probs_with_prior(alpha, &PI_US_18PLUS)
     }
 }
 
@@ -489,6 +499,89 @@ impl GeoTable {
         let fips = parse_state_fips(raw)?;
         self.get_state(fips).map(|r| r.key as u32)
     }
+
+    #[inline]
+    fn smoothed_state_prior(&self, state_fips: u32, alpha: f64) -> [f64; 5] {
+        match self.get_state(state_fips) {
+            Some(rec) => rec.smoothed_probs_with_prior(alpha, &PI_US_18PLUS),
+            None => PI_US_18PLUS,
+        }
+    }
+
+    #[inline]
+    fn smoothed_county_prior(&self, county_fips: u32, alpha: f64) -> [f64; 5] {
+        let parent = self.smoothed_state_prior(county_fips / 1000, alpha);
+        match self.get_county(county_fips) {
+            Some(rec) => rec.smoothed_probs_with_prior(alpha, &parent),
+            None => parent,
+        }
+    }
+
+    #[inline]
+    fn smoothed_tract_prior(&self, tract_fips: u64, alpha: f64) -> [f64; 5] {
+        let county_fips = (tract_fips / 1_000_000) as u32;
+        let parent = self.smoothed_county_prior(county_fips, alpha);
+        match global_tracts().get_tract(tract_fips) {
+            Some(rec) => rec.smoothed_probs_with_prior(alpha, &parent),
+            None => parent,
+        }
+    }
+
+    #[inline]
+    fn smoothed_block_group_prior(&self, bg_fips: u64, alpha: f64) -> [f64; 5] {
+        let tract_fips = bg_fips / 10;
+        let parent = self.smoothed_tract_prior(tract_fips, alpha);
+        let state_fips = (bg_fips / 10_000_000_000) as u32;
+        if let Some(tbl) = get_state_block_table(state_fips) {
+            if let Some(rec) = tbl.get_block_group(bg_fips) {
+                return rec.smoothed_probs_with_prior(alpha, &parent);
+            }
+        }
+        parent
+    }
+
+    /// Resolve the hierarchical Empirical Bayes parent prior for `gm`:
+    /// `block -> block_group -> tract -> county -> state -> PI_US_18PLUS`
+    /// (and `zip -> county -> state -> PI_US_18PLUS` when county/state hints were resolved).
+    #[inline]
+    pub fn parent_prior_for(&self, gm: &GeoMatch, alpha: f64) -> [f64; 5] {
+        match gm.level {
+            GeoLevel::Block => self.smoothed_block_group_prior(gm.record.key / 1_000, alpha),
+            GeoLevel::BlockGroup => self.smoothed_tract_prior(gm.record.key / 10, alpha),
+            GeoLevel::Tract => {
+                let county_fips = gm
+                    .county_fips
+                    .unwrap_or((gm.record.key / 1_000_000) as u32);
+                self.smoothed_county_prior(county_fips, alpha)
+            }
+            GeoLevel::Zip => {
+                if let Some(cfips) = gm.county_fips {
+                    self.smoothed_county_prior(cfips, alpha)
+                } else if let Some(sfips) = gm.state_fips {
+                    self.smoothed_state_prior(sfips, alpha)
+                } else {
+                    PI_US_18PLUS
+                }
+            }
+            GeoLevel::County => {
+                let state_fips = gm.state_fips.unwrap_or((gm.record.key / 1_000) as u32);
+                self.smoothed_state_prior(state_fips, alpha)
+            }
+            GeoLevel::State | GeoLevel::None => PI_US_18PLUS,
+        }
+    }
+
+    /// Compute hierarchically Empirical-Bayes smoothed probabilities for `gm`,
+    /// shrinking small geographies toward their immediate available parent geography
+    /// (`block -> block_group -> tract -> county -> state -> US`) rather than the national mean.
+    #[inline]
+    pub fn smoothed_probs_for_match(&self, gm: &GeoMatch, alpha: f64) -> [f64; 5] {
+        if alpha.is_nan() || alpha <= 0.0 {
+            return gm.record.raw_probs_f64();
+        }
+        let parent = self.parent_prior_for(gm, alpha);
+        gm.record.smoothed_probs_with_prior(alpha, &parent)
+    }
 }
 
 /// Embedded 2020 US Census Tract lookup table (`N2DTRK01`).
@@ -808,6 +901,22 @@ const fn age_to_bin10(age: i32) -> usize {
 }
 
 #[inline]
+const fn county_bin_to_state_range(bin10: usize) -> (usize, usize) {
+    match bin10 {
+        0 => (0, 4),   // 0-17
+        1 => (4, 8),   // 18-24
+        2 => (8, 9),   // 25-29
+        3 => (9, 10),  // 30-34
+        4 => (10, 12), // 35-44
+        5 => (12, 14), // 45-54
+        6 => (14, 17), // 55-64
+        7 => (17, 20), // 65-74
+        8 => (20, 22), // 75-84
+        _ => (22, 23), // 85+
+    }
+}
+
+#[inline]
 fn compute_p12_likelihood(
     q: &[u16],
     stride: usize,
@@ -843,6 +952,67 @@ fn compute_p12_likelihood(
         *slot = (raw * INV_SCALE_U16).max(eps);
     }
     out
+}
+
+/// Compute 18+-conditioned P12 likelihood for a single race `r` over age-bin range `bin_range`:
+/// - For adult bins (`b0 >= adult_start`) or sex-only (`bin_range = None`), returns the exact
+///   conditional probability `P(age, sex | r, age >= 18) = P_P12(age, sex | r) / P_P12(age >= 18 | r)`,
+///   summing to 1.0 over all adult `(sex, age_bin)` cells (and over `{Male, Female}` for sex-only).
+/// - For minor bins (`b1 <= adult_start`), returns `P_P12(age, sex | r) / P_P12(age >= 18 | r)`,
+///   which analytically cancels `N_18+(r)` when fused with an 18+ geographic prior to recover exact
+///   minor counts `N(r, age, sex)`.
+/// Returns `None` when `mass_18 < min_adult_mass` so the caller can fall back per-race to state/US P12.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn compute_p12_race_18plus(
+    q: &[u16],
+    stride: usize,
+    n_bins: usize,
+    adult_start: usize,
+    r: usize,
+    bin_range: Option<(usize, usize)>,
+    sex: Option<Sex>,
+    min_adult_mass: f64,
+    eps: f64,
+) -> Option<f64> {
+    let base = r * stride;
+    let male_18: f64 = q[base + adult_start..base + n_bins]
+        .iter()
+        .map(|&v| v as f64)
+        .sum();
+    let female_18: f64 = q[base + n_bins + adult_start..base + 2 * n_bins]
+        .iter()
+        .map(|&v| v as f64)
+        .sum();
+    let mass_18 = male_18 + female_18;
+    if mass_18 < min_adult_mass || mass_18 <= 0.0 {
+        return None;
+    }
+
+    let num = match (sex, bin_range) {
+        (Some(s), Some((b0, b1))) => {
+            let s_off = match s {
+                Sex::Male => 0,
+                Sex::Female => n_bins,
+            };
+            q[base + s_off + b0..base + s_off + b1]
+                .iter()
+                .map(|&v| v as f64)
+                .sum()
+        }
+        (None, Some((b0, b1))) => {
+            let m: f64 = q[base + b0..base + b1].iter().map(|&v| v as f64).sum();
+            let f: f64 = q[base + n_bins + b0..base + n_bins + b1]
+                .iter()
+                .map(|&v| v as f64)
+                .sum();
+            m + f
+        }
+        (Some(Sex::Male), None) => male_18,
+        (Some(Sex::Female), None) => female_18,
+        (None, None) => mass_18,
+    };
+    Some((num / mass_18).max(eps))
 }
 
 /// Embedded 2020 US Census DHC Table P12 (`P12H-P12O`) Sex-by-Age-by-Race likelihood table (`N2DP1201`).
@@ -971,7 +1141,7 @@ impl P12Table {
             .map(|idx| &self.counties[idx])
     }
 
-    /// Compute `L(age, sex | race, geo)` selecting `County P12 -> State P12 -> US National P12`.
+    /// Compute all-ages `L(age, sex | race, geo)` selecting `County P12 -> State P12 -> US National P12`.
     /// Applies a `1e-4` probability floor per race so sparse/zero cells never produce `0/0` NaNs.
     #[inline]
     pub fn likelihood(
@@ -1005,6 +1175,125 @@ impl P12Table {
             let bin = valid_age.map(age_to_bin23);
             compute_p12_likelihood(&rec.q, 46, 23, bin, sex, P12_EPS)
         })
+    }
+
+    /// Compute 18+-conditioned P12 likelihood `L(age, sex | race, geo, base=18+)` for fusing
+    /// with 18+ Census geography tables (`P11` / `P4`) or `PI_US_18PLUS`.
+    ///
+    /// Divides each race's P12 cell mass by its 18+ mass `P_P12(age >= 18 | race, geo)` so:
+    /// - Adult queries (`age >= 18` or `age = None, sex = Some`) yield exact conditional
+    ///   likelihoods `P(age, sex | race, geo, age >= 18)` that marginalize back to `1.0`
+    ///   per race without double-counting `P(age >= 18 | race)`.
+    /// - Minor queries (`age < 18`) cancel `N_18+(race)` analytically against 18+ `P_geo`
+    ///   to recover exact minor counts `N(race, age, sex)`.
+    /// - Sparse rural counties with `<5%` adult mass for a race fall back per-race to the
+    ///   matching collapsed age range in parent State / US P12.
+    #[inline]
+    pub fn likelihood_18plus(
+        &self,
+        state_fips: Option<u32>,
+        county_fips: Option<u32>,
+        age: Option<i32>,
+        sex: Option<Sex>,
+    ) -> Option<[f64; 5]> {
+        let valid_age = age.filter(|&a| (0..=125).contains(&a));
+        if valid_age.is_none() && sex.is_none() {
+            return None;
+        }
+
+        let eff_state = state_fips.or_else(|| county_fips.map(|c| c / 1000));
+        let state_fallback = eff_state
+            .and_then(|sfips| self.get_state(sfips))
+            .or_else(|| self.get_state(0));
+        let us_fallback = self.get_state(0);
+
+        if let Some(cfips) = county_fips {
+            if let Some(rec) = self.get_county(cfips) {
+                let bin10 = valid_age.map(age_to_bin10);
+                let county_range = bin10.map(|b| (b, b + 1));
+                let state_range = bin10.map(county_bin_to_state_range);
+                let mut out = [P12_EPS; 5];
+                for (r, slot) in out.iter_mut().enumerate() {
+                    if let Some(v) = compute_p12_race_18plus(
+                        &rec.q,
+                        20,
+                        10,
+                        P12_COUNTY_ADULT_START,
+                        r,
+                        county_range,
+                        sex,
+                        P12_MIN_ADULT_MASS,
+                        P12_EPS,
+                    ) {
+                        *slot = v;
+                    } else if let Some(v) = state_fallback.and_then(|st| {
+                        compute_p12_race_18plus(
+                            &st.q,
+                            46,
+                            23,
+                            P12_STATE_ADULT_START,
+                            r,
+                            state_range,
+                            sex,
+                            0.0,
+                            P12_EPS,
+                        )
+                    }) {
+                        *slot = v;
+                    } else if let Some(v) = us_fallback.and_then(|us| {
+                        compute_p12_race_18plus(
+                            &us.q,
+                            46,
+                            23,
+                            P12_STATE_ADULT_START,
+                            r,
+                            state_range,
+                            sex,
+                            0.0,
+                            P12_EPS,
+                        )
+                    }) {
+                        *slot = v;
+                    }
+                }
+                return Some(out);
+            }
+        }
+
+        let rec = state_fallback?;
+        let bin23 = valid_age.map(age_to_bin23);
+        let state_range = bin23.map(|b| (b, b + 1));
+        let mut out = [P12_EPS; 5];
+        for (r, slot) in out.iter_mut().enumerate() {
+            if let Some(v) = compute_p12_race_18plus(
+                &rec.q,
+                46,
+                23,
+                P12_STATE_ADULT_START,
+                r,
+                state_range,
+                sex,
+                P12_MIN_ADULT_MASS,
+                P12_EPS,
+            ) {
+                *slot = v;
+            } else if let Some(v) = us_fallback.and_then(|us| {
+                compute_p12_race_18plus(
+                    &us.q,
+                    46,
+                    23,
+                    P12_STATE_ADULT_START,
+                    r,
+                    state_range,
+                    sex,
+                    0.0,
+                    P12_EPS,
+                )
+            }) {
+                *slot = v;
+            }
+        }
+        Some(out)
     }
 }
 
@@ -1749,6 +2038,218 @@ mod tests {
             .unwrap();
         assert_eq!(m_trk.level, GeoLevel::Tract);
         assert_eq!(m_trk.formatted_code(), "37063000101");
+
+        set_geo_cache_dir(None);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_p12_18plus_conditioning_marginalization_and_minor_recovery() {
+        let p12 = global_p12();
+        assert!(p12.likelihood_18plus(Some(37), Some(37063), None, None).is_none());
+
+        // Representative ages for the 19 adult bins (4..23) in 23-bin US/State P12
+        let adult_ages_23 = [
+            18, 20, 21, 22, 25, 30, 35, 40, 45, 50, 55, 60, 62, 65, 67, 70, 75, 80, 85,
+        ];
+        // Representative ages for the 9 adult bins (1..10) in 10-bin County P12
+        let adult_ages_10 = [20, 25, 30, 35, 45, 55, 65, 75, 85];
+
+        // 1. State / US: summing L_18plus over all adult (age_bin, sex) pairs == 1.0 for every race
+        for st in [None, Some(6), Some(37)] {
+            let mut sum_bins = [0.0f64; 5];
+            for &age in &adult_ages_23 {
+                for sex in [Sex::Male, Sex::Female] {
+                    let l = p12.likelihood_18plus(st, None, Some(age), Some(sex)).unwrap();
+                    for r in 0..5 {
+                        sum_bins[r] += l[r];
+                    }
+                }
+            }
+            for r in 0..5 {
+                assert!(
+                    (sum_bins[r] - 1.0).abs() < 2e-3,
+                    "state={st:?} race={r} adult sum={}",
+                    sum_bins[r]
+                );
+            }
+
+            // Sex-only 18+ likelihoods sum to 1.0 across Male + Female for every race
+            let lm = p12.likelihood_18plus(st, None, None, Some(Sex::Male)).unwrap();
+            let lf = p12.likelihood_18plus(st, None, None, Some(Sex::Female)).unwrap();
+            for r in 0..5 {
+                assert!(
+                    (lm[r] + lf[r] - 1.0).abs() < 1e-6,
+                    "state={st:?} race={r} sex sum={}",
+                    lm[r] + lf[r]
+                );
+            }
+        }
+
+        // 2. County (Durham NC 37063): adult (age_bin, sex) sum == 1.0 and sex-only sum == 1.0
+        let mut sum_cty = [0.0f64; 5];
+        for &age in &adult_ages_10 {
+            for sex in [Sex::Male, Sex::Female] {
+                let l = p12
+                    .likelihood_18plus(Some(37), Some(37063), Some(age), Some(sex))
+                    .unwrap();
+                for r in 0..5 {
+                    sum_cty[r] += l[r];
+                }
+            }
+        }
+        for r in 0..5 {
+            assert!(
+                (sum_cty[r] - 1.0).abs() < 2e-3,
+                "county 37063 race={r} adult sum={}",
+                sum_cty[r]
+            );
+        }
+        let lm_c = p12
+            .likelihood_18plus(Some(37), Some(37063), None, Some(Sex::Male))
+            .unwrap();
+        let lf_c = p12
+            .likelihood_18plus(Some(37), Some(37063), None, Some(Sex::Female))
+            .unwrap();
+        for r in 0..5 {
+            assert!((lm_c[r] + lf_c[r] - 1.0).abs() < 1e-6);
+        }
+
+        // 3. 18+ conditioning removes the P(age >= 18 | race) factor so adult Hispanic (~1.17x)
+        //    and Other (~1.25x) likelihood ratios vs White match conditional adult demographics
+        let raw_30 = p12.likelihood(None, None, Some(30), Some(Sex::Female)).unwrap();
+        let c18_30 = p12
+            .likelihood_18plus(None, None, Some(30), Some(Sex::Female))
+            .unwrap();
+        let h_boost = (c18_30[2] / c18_30[0]) / (raw_30[2] / raw_30[0]);
+        let o_boost = (c18_30[4] / c18_30[0]) / (raw_30[4] / raw_30[0]);
+        assert!(h_boost > 1.15 && h_boost < 1.20, "h_boost={h_boost}");
+        assert!(o_boost > 1.22 && o_boost < 1.28, "o_boost={o_boost}");
+
+        // 4. Exact minor-age Bayes identity: PI_US_18PLUS * L_18plus summed over ALL 23 bins
+        //    recovers the exact 2020 Census all-ages prior PI_MODEL within u16 quantization error
+        let all_ages_23 = [
+            2, 7, 12, 16, 18, 20, 21, 22, 25, 30, 35, 40, 45, 50, 55, 60, 62, 65, 67, 70, 75, 80,
+            85,
+        ];
+        let mut all_unnorm = [0.0f64; 5];
+        for &age in &all_ages_23 {
+            let l = p12.likelihood_18plus(None, None, Some(age), None).unwrap();
+            for r in 0..5 {
+                all_unnorm[r] += PI_US_18PLUS[r] * l[r];
+            }
+        }
+        let tot: f64 = all_unnorm.iter().sum();
+        for r in 0..5 {
+            let recovered = all_unnorm[r] / tot;
+            assert!(
+                (recovered - PI_MODEL[r]).abs() < 5e-4,
+                "race={r} recovered={recovered} expected={}",
+                PI_MODEL[r]
+            );
+        }
+
+        // 5. Sparse rural county with 0 Black adults (Searcy County, AR 05129) falls back cleanly
+        //    to Arkansas state P12 without NaN/Inf for both adult and minor queries
+        for (age, sex) in [
+            (Some(30), Some(Sex::Female)),
+            (Some(10), Some(Sex::Male)),
+            (None, Some(Sex::Female)),
+        ] {
+            let l = p12.likelihood_18plus(Some(5), Some(5129), age, sex).unwrap();
+            assert!(l.iter().all(|&v| v.is_finite() && v >= P12_EPS));
+        }
+    }
+
+    #[test]
+    fn test_hierarchical_parent_geo_smoothing() {
+        let g = global_geo();
+
+        // 1. Tiny Puerto Rico tract (72033980001, pop18=2, 100% Hispanic) in Cataño Municipio (72033, ~98.9% Hispanic)
+        let pr_tract = g
+            .lookup(None, None, None, Some("72033980001"), None, None)
+            .unwrap();
+        assert_eq!(pr_tract.level, GeoLevel::Tract);
+        let nat_sm = pr_tract.record.smoothed_probs(DEFAULT_SMOOTHING_ALPHA);
+        let hier_sm = g.smoothed_probs_for_match(&pr_tract, DEFAULT_SMOOTHING_ALPHA);
+        assert!((hier_sm.iter().sum::<f64>() - 1.0).abs() < 1e-10);
+        assert!(hier_sm.iter().all(|&p| p > 0.0));
+        // Hierarchical smoothing keeps small PR tract aligned with its 98.9%-Hispanic county prior
+        assert!(nat_sm[0] > 0.10);
+        assert!(hier_sm[0] < 0.01, "hier white={}", hier_sm[0]);
+        assert!(hier_sm[2] > 0.99, "hier hispanic={}", hier_sm[2]);
+
+        // 2. Tiny Tunica County, MS tract (28143980000, pop18=2, 0 White, 0 Black) in 73.4%-Black county 28143
+        let ms_tract = g
+            .lookup(None, None, None, Some("28143980000"), None, None)
+            .unwrap();
+        let ms_nat = ms_tract.record.smoothed_probs(DEFAULT_SMOOTHING_ALPHA);
+        let ms_hier = g.smoothed_probs_for_match(&ms_tract, DEFAULT_SMOOTHING_ALPHA);
+        assert!(ms_nat[0] > ms_nat[1], "national smoothing biases toward White");
+        assert!(
+            ms_hier[1] > ms_hier[0],
+            "hierarchical smoothing shrinks toward 73.4%-Black Tunica County: {ms_hier:?}"
+        );
+
+        // 3. Zip with county/state hint shrinks toward county -> state -> US, whereas ZIP-only falls back to US
+        let pr_zip_only = g.lookup(Some("00601"), None, None, None, None, None).unwrap();
+        let pr_zip_st = g
+            .lookup(Some("00601"), None, Some("PR"), None, None, None)
+            .unwrap();
+        assert_eq!(
+            g.smoothed_probs_for_match(&pr_zip_only, DEFAULT_SMOOTHING_ALPHA),
+            pr_zip_only.record.smoothed_probs(DEFAULT_SMOOTHING_ALPHA)
+        );
+        let z_st_sm = g.smoothed_probs_for_match(&pr_zip_st, 100.0);
+        let z_nat_sm = pr_zip_only.record.smoothed_probs(100.0);
+        assert!(z_st_sm[2] > z_nat_sm[2]);
+        assert!(z_st_sm[0] < z_nat_sm[0]);
+
+        // 4. alpha=0.0 returns exact raw probabilities
+        assert_eq!(
+            g.smoothed_probs_for_match(&pr_tract, 0.0),
+            pr_tract.record.raw_probs_f64()
+        );
+
+        // 5. Block -> BlockGroup -> Tract -> County -> State hierarchy via synthetic N2DBLK01 cache
+        let tmp_root = std::env::temp_dir().join(format!(
+            "name2demo_hier_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let bg_key: u64 = 370_630_001_011;
+        let blk_key: u64 = 370_630_001_011_001;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(BLK_MAGIC);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&37u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        // BG: pop18=500, ~84% Black
+        bytes.extend_from_slice(&bg_key.to_le_bytes());
+        bytes.extend_from_slice(&500u32.to_le_bytes());
+        for q in [5000u16, 55_000, 3000, 1500] {
+            bytes.extend_from_slice(&q.to_le_bytes());
+        }
+        // Tiny Block: pop18=2, 100% White
+        bytes.extend_from_slice(&blk_key.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        for q in [65_535u16, 0, 0, 0] {
+            bytes.extend_from_slice(&q.to_le_bytes());
+        }
+        std::fs::write(tmp_root.join("37.n2dblk"), &bytes).unwrap();
+
+        set_geo_cache_dir(Some(tmp_root.clone()));
+        let m_blk = g
+            .lookup(None, None, None, None, None, Some("370630001011001"))
+            .unwrap();
+        let blk_hier = g.smoothed_probs_for_match(&m_blk, 2.0);
+        let blk_nat = m_blk.record.smoothed_probs(2.0);
+        // Tiny block shrinks strongly toward its 84%-Black Block Group instead of 11.7%-Black US mean
+        assert!(blk_hier[1] > 0.35, "blk_hier={blk_hier:?}");
+        assert!(blk_hier[1] > blk_nat[1] * 5.0);
 
         set_geo_cache_dir(None);
         let _ = std::fs::remove_dir_all(&tmp_root);

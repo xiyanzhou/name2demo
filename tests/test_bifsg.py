@@ -706,3 +706,28 @@ def test_numpy_scalars_and_mixed_sequences_regression() -> None:
         include_geo_level=True,
     )
     assert r_pd_series_geo.struct.field("geo_level").to_list() == ["zip", "none"]
+
+
+def test_hierarchical_parent_geo_smoothing_tiny_tracts_and_zips() -> None:
+    # Tiny Puerto Rico tract (72033980001, pop18=2, 100% Hispanic) shrinks toward Cataño Municipio
+    # (72033, ~98.9% Hispanic) rather than the national 18+ average.
+    r_pr = name2demo.predict_race(tract="72033980001", include_geo_level=True)
+    assert r_pr["geo_level"] == "tract"
+    _assert_probs_valid(r_pr)
+    assert r_pr["prob_hispanic"] > 0.99
+    assert r_pr["prob_white"] < 0.01
+
+    # Tiny Tunica County, MS tract (28143980000, pop18=2, 0 White, 0 Black) shrinks toward
+    # 73.4%-Black Tunica County (28143) rather than the majority-White national mean.
+    r_ms = name2demo.predict_race(tract="28143980000", include_geo_level=True)
+    assert r_ms["geo_level"] == "tract"
+    _assert_probs_valid(r_ms)
+    assert r_ms["prob_black"] > r_ms["prob_white"]
+
+    # Zip with state hint shrinks toward its state prior, whereas ZIP-only falls back to US prior.
+    r_zip_pr = name2demo.predict_race(zip="00601", state="PR", smoothing=100.0)
+    r_zip_us = name2demo.predict_race(zip="00601", smoothing=100.0)
+    _assert_probs_valid(r_zip_pr)
+    _assert_probs_valid(r_zip_us)
+    assert r_zip_pr["prob_hispanic"] > r_zip_us["prob_hispanic"]
+    assert r_zip_pr["prob_white"] < r_zip_us["prob_white"]

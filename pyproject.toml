@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "name2demo"
-version = "1.0.0"
-description = "Demographic inference from personal names and US geography"
+version = "1.1.0"
+description = "Gender and US race/ethnicity inference from names and Census geography"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -13,18 +13,7 @@ license-files = ["LICENSE"]
 authors = [
     { name = "Xiyan Zhou" },
 ]
-keywords = [
-    "demographics",
-    "names",
-    "gender",
-    "race",
-    "ethnicity",
-    "polars",
-    "pandas",
-    "rust",
-    "census",
-    "bifsg",
-]
+keywords = ["demographics", "gender", "race", "census", "bifsg", "polars", "rust"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
@@ -47,10 +36,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/xiyanzhou/name2demo"
 Repository = "https://github.com/xiyanzhou/name2demo"
 Issues = "https://github.com/xiyanzhou/name2demo/issues"
-Documentation = "https://github.com/xiyanzhou/name2demo#readme"
 
 [project.optional-dependencies]
 pandas = ["pandas>=2.0"]

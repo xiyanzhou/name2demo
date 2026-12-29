@@ -7,7 +7,7 @@
   <a href="https://github.com/xiyanzhou/name2demo/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
 </p>
 
-Gender and US race/ethnicity probabilities from names, US Census geography, and covariates. Pure Rust, offline.
+Gender and US race/ethnicity probabilities from names, Census geography, and covariates. Pure Rust, offline.
 
 ## Install
 

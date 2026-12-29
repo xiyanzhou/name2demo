@@ -791,6 +791,95 @@ class MultiHeadCalibrator:
         return cls(temperatures=temps, results=results)
 
 
+def fit_temp_and_bias_multiclass(
+    logits: Any,
+    targets: Any,
+    *,
+    sample_weights: Any | None = None,
+    l2_bias: float = 5e-3,
+    min_temp: float = 0.35,
+    max_temp: float = 3.5,
+) -> tuple[float, list[float]]:
+    """Convex joint calibration of scalar temperature `T` and zero-centered bias `b[0..K]`.
+
+    Minimizes weighted cross-entropy of `z / T + b` plus `0.5 * l2_bias * ||b||^2`
+    using L-BFGS-B in float64. Because `beta = 1/T` and `b` enter linearly into the
+    log-sum-exp, the objective is strictly convex in `(beta, b)`.
+    """
+    from scipy.optimize import minimize
+
+    z = np.asarray(logits, dtype=np.float64)
+    q = _as_float64_2d(targets)
+    n, k = z.shape
+    if n < 20:
+        return 1.0, [0.0] * k
+    q = np.clip(q, 0.0, 1.0)
+    q /= np.maximum(np.sum(q, axis=-1, keepdims=True), _EPS)
+    w = _normalize_weights(sample_weights, n)
+
+    beta_lo = 1.0 / max_temp
+    beta_hi = 1.0 / min_temp
+    bounds = [(beta_lo, beta_hi)] + [(-1.5, 1.5)] * k
+    x0 = np.zeros(1 + k, dtype=np.float64)
+    x0[0] = 1.0
+
+    def _obj(vec: np.ndarray) -> tuple[float, np.ndarray]:
+        beta = vec[0]
+        b = vec[1:]
+        s = beta * z + b[None, :]
+        lsm = log_softmax_np(s, axis=-1)
+        p = np.exp(lsm)
+        loss = float(np.sum(w * (-np.sum(q * lsm, axis=-1)))) + 0.5 * l2_bias * float(np.sum(b * b))
+        diff = w[:, None] * (p - q)
+        g = np.empty_like(vec)
+        g[0] = float(np.sum(diff * z))
+        g[1:] = np.sum(diff, axis=0) + l2_bias * b
+        return loss, g
+
+    res = minimize(_obj, x0, method="L-BFGS-B", jac=True, bounds=bounds, options={"maxiter": 100, "ftol": 1e-11})
+    beta = float(np.clip(res.x[0], beta_lo, beta_hi))
+    b = res.x[1:] - np.mean(res.x[1:])
+    return float(1.0 / beta), [float(v) for v in b]
+
+
+def fit_temp_and_bias_binary(
+    logits: Any,
+    targets_pos: Any,
+    *,
+    sample_weights: Any | None = None,
+    l2_bias: float = 5e-3,
+    min_temp: float = 0.35,
+    max_temp: float = 3.5,
+) -> tuple[float, float]:
+    """Convex joint calibration of scalar temperature `T` and scalar bias `b` for binary logits."""
+    from scipy.optimize import minimize
+
+    z = np.asarray(logits, dtype=np.float64).reshape(-1)
+    y = np.asarray(targets_pos, dtype=np.float64).reshape(-1)
+    n = len(z)
+    if n < 20:
+        return 1.0, 0.0
+    w = _normalize_weights(sample_weights, n)
+
+    beta_lo = 1.0 / max_temp
+    beta_hi = 1.0 / min_temp
+    bounds = [(beta_lo, beta_hi), (-1.5, 1.5)]
+    x0 = np.array([1.0, 0.0], dtype=np.float64)
+
+    def _obj(vec: np.ndarray) -> tuple[float, np.ndarray]:
+        beta, b = vec[0], vec[1]
+        s = beta * z + b
+        bce = np.maximum(s, 0.0) - s * y + np.log1p(np.exp(-np.abs(s)))
+        loss = float(np.sum(w * bce)) + 0.5 * l2_bias * (b * b)
+        p = np.where(s >= 0.0, 1.0 / (1.0 + np.exp(-s)), np.exp(s) / (1.0 + np.exp(s)))
+        diff = w * (p - y)
+        return loss, np.array([float(np.sum(diff * z)), float(np.sum(diff)) + l2_bias * b], dtype=np.float64)
+
+    res = minimize(_obj, x0, method="L-BFGS-B", jac=True, bounds=bounds, options={"maxiter": 100, "ftol": 1e-11})
+    beta = float(np.clip(res.x[0], beta_lo, beta_hi))
+    return float(1.0 / beta), float(res.x[1])
+
+
 def to_json_serializable(obj: Any) -> Any:
     """Recursively convert NumPy/dataclass types into JSON-serializable Python types."""
     if isinstance(obj, CalibrationResult):

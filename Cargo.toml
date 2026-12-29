@@ -1,9 +1,9 @@
 [package]
 name = "name2demo"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 authors = ["Xiyan Zhou"]
-description = "Demographic inference from personal names and US geography"
+description = "Gender and US race/ethnicity inference from names and Census geography"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/xiyanzhou/name2demo"

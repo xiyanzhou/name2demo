@@ -16,10 +16,15 @@
 //! ```
 //!
 //! - When `geo` matches and no custom `prior` is supplied, `pi = PI_US_18PLUS`,
-//!   so `pi[r] / PI_US_18PLUS[r]` cancels analytically to `P_geo(r | geo, alpha)`.
+//!   so `pi[r] / PI_US_18PLUS[r]` cancels analytically to `P_geo(r | geo, alpha)`, where
+//!   `P_geo` is hierarchically Empirical-Bayes smoothed toward its immediate parent geography
+//!   (`block -> block_group -> tract -> county -> state -> US`).
+//! - When fusing with an 18+ base prior (`geo` matched, or covariates-only with `PI_US_18PLUS`),
+//!   `L_demo(age, sex | r, p12_geo)` uses 18+-conditioned P12 (`P_P12(age, sex | r) / P_P12(age >= 18 | r)`)
+//!   so adult queries never double-count `P(age >= 18 | r)` and minor queries recover exact minor counts.
 //! - When `geo` does not match (`GeoLevel::None`) and `name` is present without custom `prior`,
-//!   `pi = PI_MODEL`, preserving exact name-only posteriors when `age`/`sex`/`party`
-//!   are absent, and multiplying `P_model(r | name) * L_demo * L_party` when covariates are given.
+//!   `pi = PI_MODEL` (all-ages), preserving exact name-only posteriors when `age`/`sex`/`party`
+//!   are absent, and multiplying `P_model(r | name) * L_demo_all_ages * L_party` when covariates are given.
 //! - When `name` is missing and `geo` or covariates match, omits the name factor.
 //! - When `name`, `geo`, and all valid covariates are missing, returns `None`.
 //! - When `alpha == 0.0` or zero-likelihood cells produce a zero/non-finite denominator,
@@ -291,12 +296,17 @@ pub fn fuse_race(
 ) -> Option<BifsgPrediction> {
     let valid_age = age.filter(|&a| (0..=125).contains(&a));
     let l_party = party.and_then(|p| cfg.party_likelihood(p));
+    let base_is_18plus = geo_match.is_some() || (name_pred.is_none() && cfg.prior.is_none());
     let l_demo = if valid_age.is_some() || sex.is_some() {
         let (sfips, cfips) = match geo_match {
             Some(gm) => (gm.state_fips, gm.county_fips),
             None => (None, None),
         };
-        global_p12().likelihood(sfips, cfips, valid_age, sex)
+        if base_is_18plus {
+            global_p12().likelihood_18plus(sfips, cfips, valid_age, sex)
+        } else {
+            global_p12().likelihood(sfips, cfips, valid_age, sex)
+        }
     } else {
         None
     };
@@ -320,7 +330,7 @@ pub fn fuse_race(
 
     match geo_match {
         Some(gm) => {
-            let p_geo = gm.record.smoothed_probs(cfg.smoothing);
+            let p_geo = global_geo().smoothed_probs_for_match(&gm, cfg.smoothing);
             let fallback = name_pred.unwrap_or_else(|| probs_f64_to_race_pred(&p_geo));
             for r in 0..5 {
                 let mut v = match cfg.prior {
@@ -1097,5 +1107,147 @@ mod tests {
             &cfg,
         );
         assert!(res_empty.is_empty());
+    }
+
+    #[test]
+    fn test_bifsg_p12_18plus_marginalization_and_minor_and_no_geo_parity() {
+        let cfg = BifsgConfig::default();
+        let g = global_geo();
+        let p12 = global_p12();
+
+        // 1. State (California): marginalizing adult (age, sex) posteriors recovers exact 18+ geo prior
+        let ca = g.lookup(None, None, Some("CA"), None, None, None).unwrap();
+        let p_ca = g.smoothed_probs_for_match(&ca, cfg.smoothing);
+        let adult_ages_23 = [
+            18, 20, 21, 22, 25, 30, 35, 40, 45, 50, 55, 60, 62, 65, 67, 70, 75, 80, 85,
+        ];
+        let mut marg_ca = [0.0f64; 5];
+        for &age in &adult_ages_23 {
+            for sex in [Sex::Male, Sex::Female] {
+                let l = p12
+                    .likelihood_18plus(ca.state_fips, ca.county_fips, Some(age), Some(sex))
+                    .unwrap();
+                // Marginal probability P(age, sex | CA, 18+) = sum_r P_geo(r) * L_18+(age, sex | r)
+                let p_cell: f64 = (0..5).map(|r| p_ca[r] * l[r]).sum();
+                let post = fuse_race(None, Some(ca), Some(age), Some(sex), None, &cfg).unwrap();
+                for r in 0..5 {
+                    marg_ca[r] += p_cell * (post.race.probs[r] as f64);
+                }
+            }
+        }
+        for r in 0..5 {
+            assert!(
+                (marg_ca[r] - p_ca[r]).abs() < 2e-4,
+                "CA race={r} marg={} expected={}",
+                marg_ca[r],
+                p_ca[r]
+            );
+        }
+
+        // 2. County (Durham NC 37063): marginalizing adult (age, sex) and sex-only recovers 18+ county prior
+        let durham = g.lookup(None, Some("37063"), Some("NC"), None, None, None).unwrap();
+        let p_dur = g.smoothed_probs_for_match(&durham, cfg.smoothing);
+        let adult_ages_10 = [20, 25, 30, 35, 45, 55, 65, 75, 85];
+        let mut marg_dur = [0.0f64; 5];
+        for &age in &adult_ages_10 {
+            for sex in [Sex::Male, Sex::Female] {
+                let l = p12
+                    .likelihood_18plus(durham.state_fips, durham.county_fips, Some(age), Some(sex))
+                    .unwrap();
+                let p_cell: f64 = (0..5).map(|r| p_dur[r] * l[r]).sum();
+                let post = fuse_race(None, Some(durham), Some(age), Some(sex), None, &cfg).unwrap();
+                for r in 0..5 {
+                    marg_dur[r] += p_cell * (post.race.probs[r] as f64);
+                }
+            }
+        }
+        for r in 0..5 {
+            assert!(
+                (marg_dur[r] - p_dur[r]).abs() < 2e-4,
+                "Durham race={r} marg={} expected={}",
+                marg_dur[r],
+                p_dur[r]
+            );
+        }
+
+        let mut marg_sex = [0.0f64; 5];
+        for sex in [Sex::Male, Sex::Female] {
+            let l = p12
+                .likelihood_18plus(durham.state_fips, durham.county_fips, None, Some(sex))
+                .unwrap();
+            let p_sex: f64 = (0..5).map(|r| p_dur[r] * l[r]).sum();
+            let post = fuse_race(None, Some(durham), None, Some(sex), None, &cfg).unwrap();
+            for r in 0..5 {
+                marg_sex[r] += p_sex * (post.race.probs[r] as f64);
+            }
+        }
+        for r in 0..5 {
+            assert!((marg_sex[r] - p_dur[r]).abs() < 1e-5);
+        }
+
+        // 3. Minor age (<18) fused with 18+ geo recovers exact minor race shift (higher Hispanic share than elderly)
+        let ca_child = fuse_race(None, Some(ca), Some(10), Some(Sex::Female), None, &cfg).unwrap();
+        let ca_elder = fuse_race(None, Some(ca), Some(75), Some(Sex::Female), None, &cfg).unwrap();
+        assert!(ca_child.race.probs.iter().all(|p| p.is_finite() && *p > 0.0));
+        assert!(ca_child.race.probs[2] > ca_elder.race.probs[2]);
+        assert!(ca_elder.race.probs[0] > ca_child.race.probs[0]);
+
+        // 4. Name-only + age (no geo, no custom prior) uses all-ages P12 against all-ages PI_MODEL
+        let np = RacePrediction {
+            probs: [0.40, 0.20, 0.20, 0.10, 0.10],
+        };
+        let fused_no_geo = fuse_race(Some(np), None, Some(30), Some(Sex::Female), None, &cfg).unwrap();
+        let l_all = p12.likelihood(None, None, Some(30), Some(Sex::Female)).unwrap();
+        let mut exp_unnorm = [0.0f64; 5];
+        for r in 0..5 {
+            exp_unnorm[r] = (np.probs[r] as f64) * l_all[r];
+        }
+        let s: f64 = exp_unnorm.iter().sum();
+        for r in 0..5 {
+            assert!((fused_no_geo.race.probs[r] as f64 - exp_unnorm[r] / s).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_bifsg_hierarchical_smoothing_in_fusion() {
+        let cfg = BifsgConfig::default();
+        // Tiny Puerto Rico tract (72033980001, pop18=2, 100% Hispanic) in 98.9%-Hispanic county 72033
+        let pr_geo = predict_race_geo_one(
+            "",
+            "",
+            None,
+            None,
+            None,
+            Some("72033980001"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(pr_geo.geo_level, GeoLevel::Tract);
+        assert!(pr_geo.race.probs[2] > 0.99);
+        assert!(pr_geo.race.probs[0] < 0.01);
+
+        // Tiny Tunica County, MS tract (28143980000, pop18=2, 0 W, 0 B) in 73.4%-Black county 28143
+        let ms_geo = predict_race_geo_one(
+            "",
+            "",
+            None,
+            None,
+            None,
+            Some("28143980000"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(ms_geo.geo_level, GeoLevel::Tract);
+        assert!(ms_geo.race.probs[1] > ms_geo.race.probs[0]);
     }
 }

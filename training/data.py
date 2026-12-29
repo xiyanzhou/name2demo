@@ -53,25 +53,34 @@ from .normalize import (
 )
 
 # =============================================================================
-# Verified Live URLs (HTTP-verified 2026-12-14 in docs/research_and_design.md)
+# Verified Live URLs (All HTTP 200 verified)
 # =============================================================================
 
 URLS: dict[str, str] = {
+    # US Race/Ethnicity
     "census2020_last_race": "https://www2.census.gov/topics/genealogy/2020surnames/Names2020_LastNames_RaceHispanic.xlsx",
     "census2020_first_race": "https://www2.census.gov/topics/genealogy/2020surnames/Names2020_FirstNames_RaceHispanic.xlsx",
     "census2020_first_sex": "https://www2.census.gov/topics/genealogy/2020surnames/Names2020_FirstNames_Sex.xlsx",
     "census2010_last_zip": "https://www2.census.gov/topics/genealogy/2010surnames/names.zip",
-    "rosenman_first_r_given_n": "https://dataverse.harvard.edu/api/access/datafile/7060179",
-    "rosenman_first_n_given_r": "https://dataverse.harvard.edu/api/access/datafile/7060181",
-    "rosenman_last_r_given_n": "https://dataverse.harvard.edu/api/access/datafile/7060183",
-    "rosenman_last_n_given_r": "https://dataverse.harvard.edu/api/access/datafile/7060185",
-    "rosenman_middle_r_given_n": "https://dataverse.harvard.edu/api/access/datafile/7060187",
+    "census2000_last_zip": "https://www2.census.gov/topics/genealogy/2000surnames/names.zip",
+    "rosenman_first_parquet": "https://raw.githubusercontent.com/appeler/ethnicolr/master/ethnicolr/data/rosenman/first_name_race.parquet",
+    "rosenman_last_parquet": "https://raw.githubusercontent.com/appeler/ethnicolr/master/ethnicolr/data/rosenman/last_name_race.parquet",
+    "rosenman_stats_json": "https://raw.githubusercontent.com/appeler/ethnicolr/master/ethnicolr/data/rosenman/rosenman_stats.json",
     "ncsbe_statewide_zip": "https://s3.amazonaws.com/dl.ncsbe.gov/data/ncvoter_Statewide.zip",
+    "nyc_baby_names_csv": "https://data.cityofnewyork.us/resource/25th-nujf.csv?$limit=100000",
+    # US & International Gender
     "ssa_primary_zip": "https://github.com/dxdc/babynames/archive/refs/heads/main.zip",
     "ssa_fallback_txt": "https://raw.githubusercontent.com/hackerb9/ssa-baby-names/main/alldata.txt",
-    "wgnd2_code_tab": "https://dataverse.harvard.edu/api/access/datafile/4750348",
-    "wgnd2_nocode_tab": "https://dataverse.harvard.edu/api/access/datafile/4750351",
-    "tzioumis_2018_xlsx": "https://dataverse.harvard.edu/api/access/datafile/3078263?format=original",
+    "wgnd2_d1_csv_gz": "https://raw.githubusercontent.com/IES-platform/r4r_gender/main/genderit/python/dictionaries/d1.csv.gz",
+    "brazil_ibge_gz": "https://data.brasil.io/dataset/genero-nomes/grupos.csv.gz",
+    "spain_ine_female_csv": "https://raw.githubusercontent.com/marcboquet/spanish-names/master/mujeres.csv",
+    "spain_ine_male_csv": "https://raw.githubusercontent.com/marcboquet/spanish-names/master/hombres.csv",
+    "insee_births_2023_zip": "https://www.insee.fr/fr/statistiques/fichier/8205621/prenoms-2023-nat_csv.zip",
+    "insee_deaths_2024_csv": "https://huggingface.co/datasets/eltorio/french_first_names_insee_2024/resolve/main/firstnames.csv",
+    "uci_gender_zip": "https://archive.ics.uci.edu/static/public/591/gender+by+name.zip",
+    "persian_gender_csv": "https://huggingface.co/datasets/farbodbij/persian-gender-by-name/resolve/main/persian-gender-by-name.csv",
+    # External Zero-Shot OOD Benchmarks (evaluation-only)
+    "tzioumis_2018_xlsx": "https://raw.githubusercontent.com/jacobkap/predictrace/master/data-raw/firstnames.xlsx",
     "nomquamgender_json": "https://raw.githubusercontent.com/ianvanbuskirk/nomquamgender/main/src/nomquamgender/name_data.json",
 }
 
@@ -590,15 +599,17 @@ def parse_census_2020_sex_xlsx(xlsx_path: Path) -> MarginalTable:
     )
 
 
-def parse_census_2010_last_zip(zip_path: Path) -> MarginalTable:
-    """Parse `Names_2010Census.csv` from `2010surnames/names.zip` with `(S)` imputation."""
+def _parse_census_legacy_last_zip(zip_path: Path, *, source_name: str, prefer_substr: str = "") -> MarginalTable:
+    """Parse Census 2000 (`app_c.csv`) or Census 2010 (`Names_2010Census.csv`) with `(S)` imputation."""
     agg_weighted: dict[str, np.ndarray] = {}
     agg_counts: dict[str, float] = {}
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        csv_members = [m for m in zf.namelist() if m.lower().endswith(".csv") and "2010" in m]
-        if not csv_members:
-            csv_members = [m for m in zf.namelist() if m.lower().endswith(".csv")]
+        csv_members = [m for m in zf.namelist() if m.lower().endswith(".csv")]
+        if prefer_substr:
+            preferred = [m for m in csv_members if prefer_substr.lower() in m.lower()]
+            if preferred:
+                csv_members = preferred
         if not csv_members:
             raise ValueError(f"No CSV found inside {zip_path}")
 
@@ -661,9 +672,196 @@ def parse_census_2010_last_zip(zip_path: Path) -> MarginalTable:
         names=names,
         probs=probs,
         counts=counts,
-        source="census2010_last_race",
+        source=source_name,
         field_kind="last",
         task="race",
+    )
+
+
+def parse_census_2010_last_zip(zip_path: Path) -> MarginalTable:
+    """Parse `Names_2010Census.csv` from `2010surnames/names.zip` with `(S)` imputation."""
+    return _parse_census_legacy_last_zip(zip_path, source_name="census2010_last_race", prefer_substr="2010")
+
+
+def parse_census_2000_last_zip(zip_path: Path) -> MarginalTable:
+    """Parse `app_c.csv` from `2000surnames/names.zip` with `(S)` imputation."""
+    return _parse_census_legacy_last_zip(zip_path, source_name="census2000_last_race", prefer_substr="app_c")
+
+
+def parse_rosenman_parquet_prior_shifted(
+    parquet_path: Path,
+    stats_json_path: Path,
+    *,
+    field_kind: str,
+    source_name: str,
+    base_count: float = 12.0,
+) -> MarginalTable:
+    """Parse Rosenman et al. (2023) `P_ros(race | name)` parquet (CC0 / ethnicolr mirror)
+    and apply exact Bayes prior-shift from 6-state voter marginal `pi_ros` to 2020 US national
+    prior `US_PI`, with Kish ESS efficiency scaling on the conservative tail count.
+    """
+    import polars as pl
+
+    stats = json.loads(stats_json_path.read_text(encoding="utf-8"))
+    marg = stats["voter_population_marginal"]
+    pi_ros = np.asarray(
+        [marg["white"], marg["black"], marg["hispanic"], marg["asian"], marg["other"]],
+        dtype=np.float64,
+    )
+    pi_ros /= max(float(pi_ros.sum()), 1e-12)
+    # Importance weight ratio w_r = pi_US[r] / pi_ros[r]
+    w_ratio = np.clip(US_PI / np.maximum(pi_ros, 1e-6), 0.25, 6.0)
+
+    df = pl.read_parquet(parquet_path)
+    raw_names = df["name"].to_list()
+    prob_mat = df.select(["white", "black", "hispanic", "asian", "other"]).to_numpy().astype(np.float64)
+
+    agg_p: dict[str, np.ndarray] = {}
+    agg_c: dict[str, float] = {}
+    for i, raw_n in enumerate(raw_names):
+        if raw_n is None:
+            continue
+        norm = normalize_name(str(raw_n))
+        if not norm or len(norm) < 2 or norm in _SUMMARY_ROW_NAMES:
+            continue
+        p_ros = np.maximum(prob_mat[i], 0.0)
+        s_ros = float(p_ros.sum())
+        if s_ros <= 0.0:
+            continue
+        p_ros /= s_ros
+        num = p_ros * w_ratio
+        denom = float(num.sum())
+        if denom <= 0.0:
+            continue
+        p_us = num / denom
+        # Kish efficiency factor in (0, 1] for importance-weighted proportions
+        kish_eff = (denom * denom) / max(float(np.sum(p_ros * (w_ratio ** 2))), 1e-12)
+        eff_c = max(base_count * kish_eff, 1.0)
+        if norm in agg_p:
+            agg_p[norm] += p_us * eff_c
+            agg_c[norm] += eff_c
+        else:
+            agg_p[norm] = p_us * eff_c
+            agg_c[norm] = eff_c
+
+    names = sorted(agg_p.keys())
+    probs = np.zeros((len(names), 5), dtype=np.float32)
+    counts = np.zeros(len(names), dtype=np.float32)
+    for i, name in enumerate(names):
+        v = agg_p[name]
+        probs[i] = (v / max(float(v.sum()), 1e-12)).astype(np.float32)
+        counts[i] = float(agg_c[name])
+
+    return MarginalTable(
+        names=names,
+        probs=probs,
+        counts=counts,
+        source=source_name,
+        field_kind=field_kind,
+        task="race",
+    )
+
+
+def parse_nyc_baby_names_csv(csv_path: Path) -> tuple[MarginalTable, MarginalTable]:
+    """Parse NYC Open Data Popular Baby Names (`25th-nujf.csv`) into `(race_table, sex_table)`.
+
+    Deduplicates exact duplicate rows present in NYC Socrata exports, normalizes legacy
+    abbreviated ethnicity labels, and applies NYC -> US national Bayes prior-shift + Kish ESS
+    for the 4 reported OMB groups (`white, black, hispanic, api`).
+    """
+    eth_map = {
+        "WHITE NON HISPANIC": 0,
+        "WHITE NON HISP": 0,
+        "BLACK NON HISPANIC": 1,
+        "BLACK NON HISP": 1,
+        "HISPANIC": 2,
+        "ASIAN AND PACIFIC ISLANDER": 3,
+        "ASIAN AND PACI": 3,
+    }
+    seen_keys: set[tuple[str, str, int, str, int]] = set()
+    agg_race: dict[str, np.ndarray] = {}
+    agg_sex: dict[str, np.ndarray] = {}
+
+    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            yr = (row.get("brth_yr") or row.get("Year of Birth") or "").strip()
+            g_raw = (row.get("gndr") or row.get("Gender") or "").strip().upper()
+            e_raw = (row.get("ethcty") or row.get("Ethnicity") or "").strip().upper()
+            nm_raw = (row.get("nm") or row.get("Child's First Name") or "").strip()
+            cnt_f = _to_float(row.get("cnt") or row.get("Count"))
+            if cnt_f is None or cnt_f <= 0.0:
+                continue
+            cnt = int(round(cnt_f))
+            r_id = eth_map.get(e_raw, -1)
+            g_id = 0 if g_raw == "FEMALE" else (1 if g_raw == "MALE" else -1)
+            norm = normalize_name(nm_raw)
+            if not norm or len(norm) < 2 or r_id < 0 or g_id < 0:
+                continue
+            dedup_key = (yr, g_raw, r_id, norm, cnt)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            if norm not in agg_race:
+                agg_race[norm] = np.zeros(5, dtype=np.float64)
+            agg_race[norm][r_id] += float(cnt)
+
+            if norm not in agg_sex:
+                agg_sex[norm] = np.zeros(2, dtype=np.float64)
+            agg_sex[norm][g_id] += float(cnt)
+
+    # NYC empirical prior over the 4 reported classes -> US national 4-class prior
+    nyc_tot = np.zeros(5, dtype=np.float64)
+    for v in agg_race.values():
+        nyc_tot += v
+    nyc_pi4 = nyc_tot[:4] / max(float(nyc_tot[:4].sum()), 1.0)
+    us_pi4 = US_PI[:4] / float(US_PI[:4].sum())
+    w_imp = np.ones(5, dtype=np.float64)
+    w_imp[:4] = np.clip(us_pi4 / np.maximum(nyc_pi4, 1e-6), 0.3, 4.0)
+
+    r_names = sorted(agg_race.keys())
+    r_probs = np.zeros((len(r_names), 5), dtype=np.float32)
+    r_counts = np.zeros(len(r_names), dtype=np.float32)
+    for i, name in enumerate(r_names):
+        c = agg_race[name]
+        cw = c * w_imp
+        s1 = float(cw.sum())
+        s2 = float(np.sum(c * (w_imp ** 2)))
+        if s1 <= 0.0:
+            continue
+        r_probs[i] = (cw / s1).astype(np.float32)
+        # Exact Kish ESS
+        r_counts[i] = float((s1 * s1) / max(s2, 1e-12))
+
+    s_names = sorted(agg_sex.keys())
+    s_probs = np.zeros((len(s_names), 2), dtype=np.float32)
+    s_counts = np.zeros(len(s_names), dtype=np.float32)
+    for i, name in enumerate(s_names):
+        v = agg_sex[name]
+        s = float(v.sum())
+        if s <= 0.0:
+            continue
+        s_probs[i] = (v / s).astype(np.float32)
+        s_counts[i] = s
+
+    return (
+        MarginalTable(
+            names=r_names,
+            probs=r_probs,
+            counts=r_counts,
+            source="nyc_baby_names_race",
+            field_kind="first",
+            task="race",
+        ),
+        MarginalTable(
+            names=s_names,
+            probs=s_probs,
+            counts=s_counts,
+            source="nyc_baby_names_sex",
+            field_kind="first",
+            task="gender",
+        ),
     )
 
 
@@ -749,16 +947,24 @@ def parse_ssa_babynames(
     parsed_any = False
     if ssa_zip_path and ssa_zip_path.is_file():
         with zipfile.ZipFile(ssa_zip_path, "r") as zf:
-            yob_files = sorted(
+            all_yob = sorted(
                 m for m in zf.namelist()
                 if Path(m).name.startswith("yob") and m.endswith(".txt")
+                and "tests/" not in m.lower() and "fixture" not in m.lower()
             )
+            # Prefer `raw/yob*.txt` if present, and guard against duplicate years
+            raw_yob = [m for m in all_yob if "/raw/" in m.lower()]
+            yob_files = raw_yob if raw_yob else all_yob
+            seen_years: set[int] = set()
             for member in yob_files:
                 fname = Path(member).name
                 try:
                     year = int(fname[3:7])
                 except ValueError:
                     continue
+                if year in seen_years:
+                    continue
+                seen_years.add(year)
                 with zf.open(member, "r") as raw_f:
                     for line in io.TextIOWrapper(raw_f, encoding="utf-8", errors="replace"):
                         parts = line.strip().split(",")
@@ -813,8 +1019,13 @@ def parse_ssa_babynames(
     )
 
 
-def parse_wgnd2_code(tab_path: Path, *, max_names: int = 500_000) -> MarginalTable:
-    """Parse WIPO WGND 2.0 (`wgnd_2_0_name-gender-code.tab`, columns `name, code, gender, wgt`).
+def parse_wgnd2_code(
+    tab_path: Path,
+    *,
+    max_names: int | None = 500_000,
+    delimiter: str | None = None,
+) -> MarginalTable:
+    """Parse WIPO WGND 2.0 (`d1.csv.gz` or `.tab`, columns `name, code, gender, wgt`).
 
     Aggregates per-country probability weights (`wgt`) across all ISO country codes to produce
     multi-country soft gender probabilities and genuine cross-country support counts.
@@ -823,8 +1034,15 @@ def parse_wgnd2_code(tab_path: Path, *, max_names: int = 500_000) -> MarginalTab
     import hashlib
 
     agg_fm: dict[str, np.ndarray] = {}
-    with open(tab_path, "r", encoding="utf-8", errors="replace") as f:
-        reader = csv.DictReader(f, delimiter="\t")
+    is_gz = str(tab_path).lower().endswith(".gz")
+    delim = delimiter if delimiter is not None else ("," if ".csv" in tab_path.name.lower() else "\t")
+    opener = (
+        (lambda p: gzip.open(p, "rt", encoding="utf-8", errors="replace"))
+        if is_gz
+        else (lambda p: open(p, "r", encoding="utf-8", errors="replace"))
+    )
+    with opener(tab_path) as f:
+        reader = csv.DictReader(f, delimiter=delim)
         for row in reader:
             g = (row.get("gender") or "").strip().strip('"').strip().upper()
             if g not in ("F", "M"):
@@ -847,7 +1065,7 @@ def parse_wgnd2_code(tab_path: Path, *, max_names: int = 500_000) -> MarginalTab
         return (-total, hashlib.blake2b(name.encode("utf-8"), digest_size=8).digest())
 
     items = list(agg_fm.items())
-    if len(items) > max_names:
+    if max_names is not None and len(items) > max_names:
         items.sort(key=_tie_key)
         items = items[:max_names]
     items.sort(key=lambda kv: kv[0])
@@ -872,8 +1090,265 @@ def parse_wgnd2_code(tab_path: Path, *, max_names: int = 500_000) -> MarginalTab
     )
 
 
-# Backward-compatible alias
-parse_wgnd2_nocode = parse_wgnd2_code
+parse_wgnd2_d1_csv_gz = parse_wgnd2_code
+
+
+def parse_brazil_ibge_gz(gz_path: Path) -> MarginalTable:
+    """Parse Brazil IBGE Census 2010 gender-names (`grupos.csv.gz` from brasil.io).
+
+    Canonical group names receive exact `(frequency_female, frequency_male)`;
+    spelling variants listed in `names` receive a discounted count only if not
+    already present as a canonical group name.
+    """
+    canonical: dict[str, np.ndarray] = {}
+    variants: dict[str, np.ndarray] = {}
+
+    with gzip.open(gz_path, "rt", encoding="utf-8", errors="replace") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            fc = max(_to_float(row.get("frequency_female")) or 0.0, 0.0)
+            mc = max(_to_float(row.get("frequency_male")) or 0.0, 0.0)
+            tot = fc + mc
+            if tot <= 0.0:
+                continue
+            pf = fc / tot
+            pm = mc / tot
+
+            canon_norm = normalize_name(row.get("name") or "")
+            if canon_norm and len(canon_norm) >= 2:
+                if canon_norm not in canonical:
+                    canonical[canon_norm] = np.zeros(2, dtype=np.float64)
+                canonical[canon_norm][0] += fc
+                canonical[canon_norm][1] += mc
+
+            raw_vars = [v for v in (row.get("names") or "").split("|") if v.strip()]
+            if raw_vars:
+                v_cnt = min(max(tot / len(raw_vars) * 0.25, 1.0), 20.0)
+                for rv in raw_vars:
+                    vn = normalize_name(rv)
+                    if not vn or len(vn) < 2 or vn == canon_norm:
+                        continue
+                    if vn not in variants:
+                        variants[vn] = np.zeros(2, dtype=np.float64)
+                    variants[vn][0] += pf * v_cnt
+                    variants[vn][1] += pm * v_cnt
+
+    merged = dict(canonical)
+    for k, v in variants.items():
+        if k not in merged:
+            merged[k] = v
+
+    names = sorted(merged.keys())
+    probs = np.zeros((len(names), 2), dtype=np.float32)
+    counts = np.zeros(len(names), dtype=np.float32)
+    for i, name in enumerate(names):
+        v = merged[name]
+        s = float(v.sum())
+        if s <= 0.0:
+            continue
+        probs[i] = (v / s).astype(np.float32)
+        counts[i] = float(s)
+
+    return MarginalTable(
+        names=names,
+        probs=probs,
+        counts=counts,
+        source="brazil_ibge_2010",
+        field_kind="first",
+        task="gender",
+    )
+
+
+def parse_spain_ine_csvs(female_csv: Path, male_csv: Path) -> MarginalTable:
+    """Parse Spain INE first names (`mujeres.csv` + `hombres.csv`, columns `nombre,frec,edad_media`)."""
+    agg_fm: dict[str, np.ndarray] = {}
+
+    for path, g_idx in ((female_csv, 0), (male_csv, 1)):
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                norm = normalize_name(row.get("nombre") or "")
+                if not norm or len(norm) < 2:
+                    continue
+                cnt = _to_float(row.get("frec"))
+                if cnt is None or cnt <= 0.0:
+                    continue
+                if norm not in agg_fm:
+                    agg_fm[norm] = np.zeros(2, dtype=np.float64)
+                agg_fm[norm][g_idx] += cnt
+
+    names = sorted(agg_fm.keys())
+    probs = np.zeros((len(names), 2), dtype=np.float32)
+    counts = np.zeros(len(names), dtype=np.float32)
+    for i, name in enumerate(names):
+        v = agg_fm[name]
+        s = float(v.sum())
+        if s <= 0.0:
+            continue
+        probs[i] = (v / s).astype(np.float32)
+        counts[i] = float(s)
+
+    return MarginalTable(
+        names=names,
+        probs=probs,
+        counts=counts,
+        source="spain_ine_sex",
+        field_kind="first",
+        task="gender",
+    )
+
+
+def parse_insee_gender(births_zip: Path, deaths_csv: Path | None = None) -> MarginalTable:
+    """Parse France INSEE 1900–2023 births (`prenoms-2023-nat_csv.zip`) merged with
+    optional INSEE 1970–2024 death records (`firstnames.csv`).
+    INSEE sex codes: `1` = Male, `2` = Female.
+    """
+    agg_fm: dict[str, np.ndarray] = {}
+
+    def _year_w(yr_str: str) -> float:
+        if yr_str.isdigit():
+            y = int(yr_str)
+            return 1.0 if y >= 1955 else math.exp(-0.08 * (1955 - y))
+        return 0.5
+
+    with zipfile.ZipFile(births_zip, "r") as zf:
+        csv_m = [m for m in zf.namelist() if m.lower().endswith(".csv")][0]
+        with zf.open(csv_m, "r") as raw_f:
+            reader = csv.DictReader(io.TextIOWrapper(raw_f, encoding="utf-8", errors="replace"), delimiter=";")
+            for row in reader:
+                raw_n = (row.get("preusuel") or row.get("PRENOM") or "").strip()
+                if not raw_n or raw_n == "_PRENOMS_RARES":
+                    continue
+                sexe = (row.get("sexe") or "").strip()
+                if sexe not in ("1", "2"):
+                    continue
+                cnt = _to_float(row.get("nombre"))
+                if cnt is None or cnt <= 0.0:
+                    continue
+                norm = normalize_name(raw_n)
+                if not norm or len(norm) < 2:
+                    continue
+                w = cnt * _year_w((row.get("annais") or "").strip())
+                if norm not in agg_fm:
+                    agg_fm[norm] = np.zeros(2, dtype=np.float64)
+                agg_fm[norm][0 if sexe == "2" else 1] += w
+
+    if deaths_csv is not None and deaths_csv.is_file():
+        with open(deaths_csv, "r", encoding="utf-8-sig", errors="replace") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                sexe = (row.get("sexe") or "").strip()
+                if sexe not in ("1", "2"):
+                    continue
+                cnt = _to_float(row.get("occurrences"))
+                if cnt is None or cnt <= 0.0:
+                    continue
+                norm = normalize_name(row.get("firstname") or "")
+                if not norm or len(norm) < 2:
+                    continue
+                w = cnt * 0.35
+                if norm not in agg_fm:
+                    agg_fm[norm] = np.zeros(2, dtype=np.float64)
+                agg_fm[norm][0 if sexe == "2" else 1] += w
+
+    names = sorted(agg_fm.keys())
+    probs = np.zeros((len(names), 2), dtype=np.float32)
+    counts = np.zeros(len(names), dtype=np.float32)
+    for i, name in enumerate(names):
+        v = agg_fm[name]
+        s = float(v.sum())
+        if s <= 0.0:
+            continue
+        probs[i] = (v / s).astype(np.float32)
+        counts[i] = float(s)
+
+    return MarginalTable(
+        names=names,
+        probs=probs,
+        counts=counts,
+        source="france_insee_sex",
+        field_kind="first",
+        task="gender",
+    )
+
+
+def parse_uci_gender_zip(zip_path: Path) -> MarginalTable:
+    """Parse UCI Gender by Name (`gender+by+name.zip`, US+UK+CA+AU, `utf-8-sig`)."""
+    agg_fm: dict[str, np.ndarray] = {}
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        csv_m = [m for m in zf.namelist() if m.lower().endswith(".csv")][0]
+        with zf.open(csv_m, "r") as raw_f:
+            reader = csv.DictReader(io.TextIOWrapper(raw_f, encoding="utf-8-sig", errors="replace"))
+            for row in reader:
+                g = (row.get("Gender") or "").strip().upper()
+                if g not in ("F", "M"):
+                    continue
+                norm = normalize_name(row.get("Name") or "")
+                if not norm or len(norm) < 2:
+                    continue
+                cnt = _to_float(row.get("Count"))
+                if cnt is None or cnt <= 0.0:
+                    continue
+                if norm not in agg_fm:
+                    agg_fm[norm] = np.zeros(2, dtype=np.float64)
+                agg_fm[norm][0 if g == "F" else 1] += cnt
+
+    names = sorted(agg_fm.keys())
+    probs = np.zeros((len(names), 2), dtype=np.float32)
+    counts = np.zeros(len(names), dtype=np.float32)
+    for i, name in enumerate(names):
+        v = agg_fm[name]
+        s = float(v.sum())
+        if s <= 0.0:
+            continue
+        probs[i] = (v / s).astype(np.float32)
+        counts[i] = float(s)
+
+    return MarginalTable(
+        names=names,
+        probs=probs,
+        counts=counts,
+        source="uci_gender_by_name",
+        field_kind="first",
+        task="gender",
+    )
+
+
+def parse_persian_gender_csv(csv_path: Path, *, unit_count: float = 3.0) -> MarginalTable:
+    """Parse Romanized Persian gender names (`persian-gender-by-name.csv`, Apache-2.0)."""
+    agg_fm: dict[str, np.ndarray] = {}
+    with open(csv_path, "r", encoding="utf-8-sig", errors="replace") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            g = (row.get("gender") or "").strip().lower()
+            if g not in ("f", "m"):
+                continue
+            norm = normalize_name(row.get("english_name") or "")
+            if not norm or len(norm) < 2:
+                continue
+            if norm not in agg_fm:
+                agg_fm[norm] = np.zeros(2, dtype=np.float64)
+            agg_fm[norm][0 if g == "f" else 1] += unit_count
+
+    names = sorted(agg_fm.keys())
+    probs = np.zeros((len(names), 2), dtype=np.float32)
+    counts = np.zeros(len(names), dtype=np.float32)
+    for i, name in enumerate(names):
+        v = agg_fm[name]
+        s = float(v.sum())
+        if s <= 0.0:
+            continue
+        probs[i] = (v / s).astype(np.float32)
+        counts[i] = float(s)
+
+    return MarginalTable(
+        names=names,
+        probs=probs,
+        counts=counts,
+        source="persian_romanized_sex",
+        field_kind="first",
+        task="gender",
+    )
 
 
 def parse_tzioumis_2018_ood(xlsx_path: Path) -> MarginalTable:
@@ -1516,18 +1991,21 @@ def prepare_datasets(
 
     if include_rosenman:
         print("[data] Preparing Rosenman et al. (2023) 6-state names (Bayes prior-shifted to US 2020)...", flush=True)
+        ros_stats = download_file(URLS["rosenman_stats_json"], raw_dir / "rosenman_stats.json", min_bytes=100)
         ros_first = _cached_marginal(
             "rosenman_first_us",
-            lambda: parse_rosenman_prior_shifted(
-                download_file(URLS["rosenman_first_n_given_r"], raw_dir / "first_raceNameProbs.tab"),
+            lambda: parse_rosenman_parquet_prior_shifted(
+                download_file(URLS["rosenman_first_parquet"], raw_dir / "rosenman_first_name_race.parquet"),
+                ros_stats,
                 field_kind="first",
                 source_name="rosenman_first_us",
             ),
         )
         ros_last = _cached_marginal(
             "rosenman_last_us",
-            lambda: parse_rosenman_prior_shifted(
-                download_file(URLS["rosenman_last_n_given_r"], raw_dir / "last_raceNameProbs.tab"),
+            lambda: parse_rosenman_parquet_prior_shifted(
+                download_file(URLS["rosenman_last_parquet"], raw_dir / "rosenman_last_name_race.parquet"),
+                ros_stats,
                 field_kind="last",
                 source_name="rosenman_last_us",
             ),
@@ -1554,9 +2032,9 @@ def prepare_datasets(
     if include_wgnd:
         print("[data] Preparing WIPO WGND 2.0 international gender names (with country weights)...", flush=True)
         wgnd_tbl = _cached_marginal(
-            "wipo_wgnd2_code",
-            lambda: parse_wgnd2_code(
-                download_file(URLS["wgnd2_code_tab"], raw_dir / "wgnd_2_0_code.tab")
+            "wipo_wgnd2_d1",
+            lambda: parse_wgnd2_d1_csv_gz(
+                download_file(URLS["wgnd2_d1_csv_gz"], raw_dir / "wgnd_2_0_d1.csv.gz")
             ),
         )
         gender_train.append(wgnd_tbl.subset_by_split("train"))
